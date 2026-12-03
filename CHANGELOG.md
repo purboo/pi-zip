@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.16
+
+- Non-TUI sessions (`print`, `json`, `rpc`) no longer start an immediate speculative summary at `agent_end` when a run
+  completes; they only arm a future pause timer if the process stays alive, eliminating summary calls aborted on
+  shutdown in short-lived subagents.
+- Warm edits no longer trigger an extra fold rewrite when a background summary for that state is already paying (in
+  flight) or ready and deferred to `turn_end`, unless the unedited context has reached Pi's compaction room.
+- Code-execution tool calls (`{ code: "..." }`) now summarize to their called tools and a short distinguishing gist
+  instead of raw JSON prefixes; `## Other tool calls` omits handles already listed in `## Folded outputs`, and the
+  default `## Files touched` skeleton budget drops from 6,000 to 4,000 tokens.
+- Calibration (`calibrate()`) now falls back to multi-point OLS (`oSource: "affine"`) across `>= 3` responses in the
+  current system epoch when providers return `cacheRead = 0` after compaction, and `firstRequest()` counts compaction
+  and branch-summary entries so post-compaction responses are not misclassified as opening requests.
+- Persisted JSON state (`cache-survival.json`, `sticky.json`) uses atomic temp-file writes with failure cleanup and
+  stale `.tmp` sweeping; branch-tail scans (`rentOf`, `calibrate`, `lastHookComp`) exit early from the newest entry
+  instead of cloning or indexing the entire branch; redundant `pi-zip/rent: { rent: 0 }` entries are skipped on turns
+  that already emit a compaction.
+
 ## 0.4.15
 
 - No behavior change. Removed local machine paths, a session name and private provider names from comments, docs and
