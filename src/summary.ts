@@ -339,7 +339,7 @@ export const BUDGET = {
 	users: envInt("SUM_USERS", 4000), // the newest requests, verbatim
 	usersFirst: envInt("SUM_USERS_FIRST", 3000), // the session's first requests (they define the task), verbatim, while they fit
 	usersShort: envInt("SUM_USERS_SHORT", 1000), // the requests between, one shortened line each (SHORT_CHARS), newest first while they fit; the rest are counted
-	files: envInt("SUM_FILES", 6000),
+	files: envInt("SUM_FILES", 4000),
 	cmds: envInt("SUM_CMDS", 5000),
 	cmdChars: envInt("SUM_CMD_CHARS", 80), // one command row's command, clipped in the middle
 	others: envInt("SUM_OTHERS", 3000),
@@ -454,6 +454,11 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 	const files = new Map<string, Map<string, string | null>>(); // path -> tool -> handle of its latest result
 	const cmds: string[] = [];
 	const others: string[] = []; // tools with neither a command nor a path (web fetch, pathless grep, custom tools)
+	const tableHandles = new Set<string>(); // handles already shown in ## Folded outputs with outcome & hint: do not duplicate in Other tool calls
+	for (const line of tableText.split("\n")) {
+		const m = TABLE_ROW.exec(line);
+		if (m) tableHandles.add(m[1]);
+	}
 	const errors: string[] = [];
 	const now: IndexRow[] = []; // every recallable result of this prefix, oldest first
 	const nowText: string[] = []; // ... and its output (to tell look-alike rows apart)
@@ -483,8 +488,11 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 				const ops = files.get(p)!;
 				ops.set(c.name, res?.entryId ? handleFor(res.entryId) : (ops.get(c.name) ?? null));
 			} else if (c.name !== RECALL_TOOL) {
-				const tag = res ? ` (${whenLabel(blockTime(res), res.userTurn)}${res.entryId ? ", " + handleFor(res.entryId) : ""})` : " (no result)";
-				others.push(`${c.name} ${shortArgs(a)}${tag}`);
+				const h = res?.entryId ? handleFor(res.entryId) : "";
+				if (!h || !tableHandles.has(h)) {
+					const tag = res ? ` (${whenLabel(blockTime(res), res.userTurn)}${h ? ", " + h : ""})` : " (no result)";
+					others.push(`${c.name} ${shortArgs(a)}${tag}`);
+				}
 			}
 			if (res?.entryId && c.name !== RECALL_TOOL) {
 				now.push({ handle: handleFor(res.entryId), tool: c.name, args: shortArgs(a, 60, shared), turn: res.userTurn, at: blockTime(res) });
@@ -506,7 +514,8 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 	const fileText = [...merged.values()].map((r) => `- ${r.path} (${[...r.ops].map(([t, h]) => (h ? `${t}: ${h}` : t)).join(", ")})`);
 	const mf = mergeItems(fileText, [], prev.files.omitted, BUDGET.lines, BUDGET.files, (l) => FILE_ROW.exec(l)?.[1]);
 	const mc = mergeItems(prev.cmds.items, cmds, prev.cmds.omitted, BUDGET.lines, BUDGET.cmds);
-	const mo = mergeItems(prev.others.items, others, prev.others.omitted, BUDGET.lines, BUDGET.others);
+	const prevOthers = tableHandles.size ? prev.others.items.filter((l) => { const m = OTHER_ROW.exec(l); return !m || !tableHandles.has(m[4]); }) : prev.others.items;
+	const mo = mergeItems(prevOthers, others, prev.others.omitted, BUDGET.lines, BUDGET.others);
 	const me = mergeItems(prev.errors.items, errors, prev.errors.omitted, BUDGET.errorLines, BUDGET.errors);
 	const out: string[] = [SUMMARY_MARK];
 	out.push(

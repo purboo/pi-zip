@@ -159,8 +159,13 @@ describe("calibrate: per model, Pi's compaction, dropped responses", () => {
 	test("a model switch: only the current model's responses are evidence; the size after a deep fold stays within 5% (one scale for both: -25%)", () => {
 		const e = switched();
 		const branch = e.map((x) => ({ type: "message", id: x.sourceEntry.id, message: x.sourceEntry.message }));
+		// With only 1 response of the new model, O transfers from the earlier model in content units ("model");
+		const oneNew = e.slice(0, e.findIndex((x) => x.sourceEntry.id === "a5") + 1);
+		const oneBranch = oneNew.map((x) => ({ type: "message", id: x.sourceEntry.id, message: x.sourceEntry.message }));
+		expect(calibrate(oneNew, undefined, oneBranch, CLA).oSource).toBe("model");
+		// Once >= 3 responses span enough content, own-model OLS recovers O and c directly ("affine", exact).
 		for (const cal of [calibrate(e), calibrate(e, undefined, branch), calibrate(e, undefined, branch, CLA)]) {
-			expect(cal.oSource).toBe("model"); // the first Claude response is no opening request: O comes from the GLM O in content units
+			expect(cal.oSource).toBe("affine");
 			for (const keep of [0.5, 0.2, 0.1]) {
 				const E = keep * content(e);
 				expect(Math.abs(sizeOf(cal, E) / (30_000 + 1.9 * E) - 1)).toBeLessThan(0.05);
@@ -571,12 +576,35 @@ describe("calibrate: the request behind a response (compactions, who carried whi
 		const k = v.findIndex((x) => x.sourceEntry.id === "r5");
 		const entries = [...v.slice(0, k + 1), edit("e1", "r1"), edit("e2", "r2"), edit("e3", "r3"), edit("e4", "r4"), mark("mk", false), ...v.slice(k + 1)];
 		const cal = calibrate(entries, undefined, asBranch(e), "anthropic/claude-like");
-		expect(cal.oSource).toBe("model"); // not "first": a5 is no opening request (the old code read O = 105K off it)
+		expect(cal.oSource).toBe("affine"); // not "first": a5 is no opening request (the old code read O = 105K off it)
 		for (const keep of [0.5, 0.2]) {
 			const E = keep * content(e);
 			expect(Math.abs(sizeOf(cal, E) / (30_000 + 1.9 * E) - 1)).toBeLessThan(0.05);
 		}
 	});
+
+	test("OLS affine fallback: a post-compaction provider returning cacheRead = 0 recovers O and c from >= 3 responses", () => {
+		// Models a long 1M-window session where Snow ~ 27.7K (R0 * Snow = 55.4K) while true O = 32.9K, c = 1.19 and every compaction req0 reads 0 cache.
+		const T = Date.parse("2026-11-25T00:00:00Z");
+		const sysMsg = SYS("s0", "x".repeat(110_700)).messages[0];
+		const sumText = "s".repeat(48_000);
+		const comp = { sourceEntry: { id: "cmp", type: "compaction", timestamp: new Date(T).toISOString(), summary: sumText, systemMessage: sysMsg, details: { by: "pi-zip" } }, messages: [sysMsg, { role: "compactionSummary", summary: sumText, tokensBefore: 0, timestamp: T }] };
+		const e = [
+			comp,
+			at(U("u1", "step 1"), T + 1_000), at(A("a1", ["c1"]), T + 2_000), R("r1", "c1", 20_000),
+			at(U("u2", "step 2"), T + 3_000), at(A("a2", ["c2"]), T + 4_000), R("r2", "c2", 24_000),
+			at(U("u3", "step 3"), T + 5_000), at(A("a3", ["c3"]), T + 6_000), R("r3", "c3", 28_000),
+			at(U("u4", "step 4"), T + 7_000), at(A("a4"), T + 8_000),
+		];
+		provider(e, 32_900, 1.19, ["a1", "a2", "a3", "a4"], () => 0);
+		as(e, ["a1", "a2", "a3", "a4"], "p", "zero-read-model");
+		const branch = [comp.sourceEntry, ...e.slice(1).map((x) => x.sourceEntry)];
+		const cal = calibrate(e, undefined, branch, "p/zero-read-model");
+		expect(cal.oSource).toBe("affine");
+		expect(Math.abs(cal.O - 32_900)).toBeLessThan(200);
+		expect(Math.abs(cal.c - 1.19)).toBeLessThan(0.02);
+	});
+
 	const as = (e: Any[], ids: string[], provider: string, model: string) => {
 		for (const x of e) if (ids.includes(x.sourceEntry.id)) Object.assign(x.sourceEntry.message, { provider, model });
 		return e;

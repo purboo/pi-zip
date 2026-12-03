@@ -319,15 +319,15 @@ describe("one producer prepares the return with one timer", () => {
 		expect(st.calls).toBe(1);
 	});
 
-	test("print/json mode (no UI): settle prepares a summary and the cold return uses it at the boundary", async () => {
+	test("print/json mode (no UI): settle does not launch an immediate speculative call before exit; a cold return still summarizes in the background", async () => {
 		const st = { calls: 0, delay: 100 };
 		const r = await rig(done, COLD_TS(), { hasUI: false, mode: "print", modelRegistry: { complete: mkComplete(st) } });
 		expect(await settle(r)).toBeUndefined();
 		await sleep(200);
-		expect(st.calls).toBe(1); // settle prepares the same return as an interactive session
+		expect(st.calls).toBe(0); // non-TUI settle avoids speculative calls that immediate shutdown would abort
 		const t0 = Date.now();
 		const req = await comeBack(r, undefined, COLD_TS());
-		expect(Date.now() - t0).toBeLessThan(50); // 0.3.1: built at the cold return, awaited
+		expect(Date.now() - t0).toBeLessThan(50); // never waits inline: starts in the background on the cold return
 		expect(req?.messages?.[0]?.role).not.toBe("compactionSummary");
 		await sleep(20);
 		expect(st.calls).toBe(1);

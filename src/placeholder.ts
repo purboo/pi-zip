@@ -183,9 +183,40 @@ export function cmdLabel(cmd: string, n = ARG_CHARS, shared?: Set<string>): stri
 	return clipMid(heredocLabel(c) ?? c, n);
 }
 
+const CODE_TOOL_RE = /\btools(?:\.([A-Za-z_]\w*)|\[['"]([A-Za-z_][\w-]*)['"]\])/g;
+const CODE_BANNER_RE = /['"`](===[^'"`\n]{2,60}===)['"`]/;
+const CODE_BOILERPLATE_RE = /^(?:import\b|const\s+[A-Z_][A-Z0-9_]*\s*=\s*['"`][^'"`\n]+['"`]\s*;?$|const\s+\w+\s*=\s*['"`]\/[^'"`\n]+['"`]\s*;?$|[}\])`'",;.\s]+$)/;
+const CODE_GIST_RE = /\b(?:tools(?:\.[A-Za-z_]\w*|\[['"][A-Za-z_][\w-]*['"]\])|text|console\.log)\s*\(/;
+
+/** A code-tool script shown by the tools it invokes and the line that tells look-alike scripts apart: a comment or banner, else the
+ *  first tool/output call line, else the first non-boilerplate line. Avoids raw JSON-escaped head+tail boilerplate noise. */
+export function codeLabel(code: string, n = ARG_CHARS): string {
+	const tools: string[] = [];
+	for (const m of code.matchAll(CODE_TOOL_RE)) {
+		const name = m[1] ?? m[2];
+		if (name && !tools.includes(name)) {
+			tools.push(name);
+			if (tools.length >= 4) break;
+		}
+	}
+	const lines = code.split("\n").map((l) => l.trim()).filter((l) => l);
+	const comment = lines.find((l) => /^\/\/\s*\S/.test(l))?.replace(/^\/\/\s*/, "");
+	const banner = CODE_BANNER_RE.exec(code)?.[1]?.replace(/^=+\s*|\s*=+$/g, "").trim();
+	const callIdx = lines.findIndex((l) => CODE_GIST_RE.test(l) && !/^text\(\s*\[\s*$/.test(l));
+	const callLine = callIdx < 0 ? undefined : (/[({]\s*$/.test(lines[callIdx]) && lines[callIdx + 1]
+		? `${lines[callIdx]} ${lines[callIdx + 1]}` : lines[callIdx])
+		.replace(/^(?:(?:const|let|var)\s+\S+\s*=\s*)?(?:await\s+)?tools(?:\.[A-Za-z_]\w*|\[['"][A-Za-z_][\w-]*['"]\])\s*\(\s*\{?\s*/, "");
+	const nonBoiler = lines.find((l) => !CODE_BOILERPLATE_RE.test(l));
+	const gist = comment ?? banner ?? callLine ?? nonBoiler ?? lines[0] ?? "";
+	const prefix = tools.length ? `[${tools.join(",")}]` : "";
+	const body = prefix && gist ? `${prefix} ${gist}` : prefix || gist;
+	return clipMid(body, n);
+}
+
 export function shortArgs(args: Any, n = ARG_CHARS, shared?: Set<string>): string {
 	if (!args || typeof args !== "object") return "";
 	if (typeof args.command === "string") return cmdLabel(args.command, n, shared);
+	if (typeof args.code === "string") return codeLabel(args.code, n);
 	const path = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : null;
 	if (path !== null && typeof args.pattern !== "string") {
 		// which slice of the file, written the way Pi's own read row writes it: "src/a.ts:1-2000", "src/a.ts:50-"

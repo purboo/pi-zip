@@ -191,7 +191,7 @@ export interface Scale {
 	real: number; // input + cacheRead + cacheWrite of the newest usable response (0 = none)
 	est: number; // estimated content that request carried
 	source: "usage" | "default"; // where c comes from
-	oSource: "summary" | "first" | "model" | "default"; // where O comes from ("model": another model's O in content units, X = O' / c')
+	oSource: "summary" | "first" | "affine" | "model" | "default"; // where O comes from ("affine": multi-point OLS; "model": another model's O in content units, X = O' / c')
 }
 /** Sizes taken as real (tests, and the ledger of a plan made without calibration). */
 export const UNIT: Scale = { O: 0, c: 1, real: 0, est: 0, source: "default", oSource: "default" };
@@ -219,6 +219,11 @@ function firstRequest(branch: Any[], key: string): { real: number; est: number; 
 	const sys: Any[] = [];
 	let est = 0;
 	for (const e of branch) {
+		if (e?.type === "compaction" || e?.type === "branch_summary") {
+			if (e.systemMessage) sys.push(e.systemMessage);
+			est += tokensOf({ role: "compactionSummary", summary: e.summary });
+			continue;
+		}
 		const m = e?.type === "message" ? e.message : e?.type === "custom_message" ? { role: "custom", content: e.content } : null;
 		if (!m) continue;
 		if (m.role === "system") { sys.push(m); continue; }
@@ -301,11 +306,31 @@ export function calibrate(entries: Any[], sys?: SysInfo, branch: Any[] = [], mod
 	const headMs = head ? Date.parse(head.timestamp) || 0 : 0;
 	// Was the request behind this response sent after the head compaction entry was written? The branch's order says (timestamps tie when
 	// a compaction follows a response in the same millisecond); without the branch the timestamps do.
+	// Reverse-scan only for head and projection response IDs so giant branches do not allocate an O(branch) Map per turn.
 	const pos = new Map<string, number>();
-	if (head) branch.forEach((e, i) => { if (typeof e?.id === "string") pos.set(e.id, i); });
+	if (head && branch.length) {
+		const wantIds = new Set<string>();
+		if (typeof head.id === "string") wantIds.add(head.id);
+		for (const r of resp) if (r.id) wantIds.add(r.id);
+		for (let i = branch.length - 1; i >= 0 && pos.size < wantIds.size; i--) {
+			const id = branch[i]?.id;
+			if (typeof id === "string" && wantIds.has(id) && !pos.has(id)) pos.set(id, i);
+		}
+	}
 	const afterHead = (r: Resp): boolean => {
 		const h = pos.get(head?.id), i = pos.get(r.id);
 		return h !== undefined && i !== undefined ? i > h : r.ts > headMs;
+	};
+	const findLastKey = (pred: (k: string) => boolean): string | undefined => {
+		for (let i = resp.length - 1; i >= 0; i--) if (pred(resp[i].key)) return resp[i].key;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const e = branch[i];
+			if (e?.type === "message" && promptOf(e.message) > 0) {
+				const k = respKey(e.message);
+				if (pred(k)) return k;
+			}
+		}
+		return undefined;
 	};
 	const opening = (r: { real: number; est: number } | null | undefined) => !!r && C0 * r.est <= 0.1 * r.real; // content small next to O
 
@@ -343,6 +368,33 @@ export function calibrate(entries: Any[], sys?: SysInfo, branch: Any[] = [], mod
 			const i = resp.findIndex((r) => afterHead(r)), r = resp[i], prev = resp[i - 1];
 			if (mine(r) && r.read > 0 && r.read < 0.8 * r.real && (!prev || r.read < 0.8 * prev.real)) ev.push({ at: i, O: r.read, S: sAt(r.nSys), src: "summary" });
 		}
+		// When no direct O evidence (opening request or warm compaction cacheRead) exists, recover O from >= 3 responses
+		// of this model in the current system epoch via ordinary least squares (real = O + c * est).
+		if (!ev.length) {
+			const pts: { x: number; y: number }[] = [];
+			for (let i = sysAt; i < resp.length; i++) {
+				const r = resp[i];
+				if (!mine(r) || (head && !afterHead(r))) continue;
+				const x = r.est + addBack(i, false);
+				if (x > 0 && r.real > 0) pts.push({ x, y: r.real });
+			}
+			if (pts.length >= 3) {
+				let minX = Infinity, maxX = -Infinity, minY = Infinity;
+				for (const p of pts) { if (p.x < minX) { minX = p.x; minY = p.y; } if (p.x > maxX) maxX = p.x; }
+				if (maxX - minX >= Math.max(8_000, 0.3 * maxX)) {
+					const mx = pts.reduce((a, p) => a + p.x, 0) / pts.length;
+					const my = pts.reduce((a, p) => a + p.y, 0) / pts.length;
+					let sxx = 0, sxy = 0, syy = 0;
+					for (const p of pts) { const dx = p.x - mx, dy = p.y - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+					if (sxx > 0 && syy > 0) {
+						const slope = sxy / sxx, intercept = my - slope * mx, r2 = (sxy * sxy) / (sxx * syy);
+						if (r2 >= 0.9 && slope >= C_MIN && slope <= C_MAX && intercept >= 0 && intercept <= minY - C_MIN * minX) {
+							ev.push({ at: resp.length - 1, O: intercept, S, src: "affine" });
+						}
+					}
+				}
+			}
+		}
 		const best = ev.sort((a, b) => b.at - a.at)[0];
 		let O = best ? Math.max(0, best.O + (best.S >= 0 && S >= 0 ? R0 * (Snow - best.S) : 0)) : R0 * Snow, oSource: Scale["oSource"] = best?.src ?? "default";
 		// the scale of the newest other model of the same provider AND the same model family (a model switch before the new model's first
@@ -351,8 +403,7 @@ export function calibrate(entries: Any[], sys?: SysInfo, branch: Any[] = [], mod
 			const prov = key.split("/")[0];
 			if (!key || !prov) return null;
 			const kin = (k: string) => !!k && k !== key && sameTokenizer(k, key);
-			const other = [...resp].reverse().find((r) => kin(r.key))?.key
-				?? [...branch].reverse().map((e) => (e?.type === "message" && promptOf(e.message) > 0 ? respKey(e.message) : "")).find(kin);
+			const other = findLastKey(kin);
 			const o = other ? fit(other, false) : null;
 			return o && o.source === "usage" && o.oSource !== "default" ? o : null;
 		};
@@ -388,8 +439,7 @@ export function calibrate(entries: Any[], sys?: SysInfo, branch: Any[] = [], mod
 		if (!best && transfer && estN > 0) {
 			// no O of its own: the newest other model's O in content units
 			// (a compaction may have taken the other model's responses out of the projection: the branch still has them)
-			const other = [...resp].reverse().find((r) => r.key && r.key !== want)?.key
-				?? [...branch].reverse().map((e) => (e?.type === "message" && promptOf(e.message) > 0 ? respKey(e.message) : "")).find((k) => k && k !== want);
+			const other = findLastKey((k) => !!k && k !== want);
 			const o = other ? fit(other, false) : null;
 			if (o && o.oSource !== "default" && o.c > 0) {
 				const X = o.O / o.c, c = clamp(N.real / (X + estN), C_MIN, C_MAX);
@@ -398,7 +448,9 @@ export function calibrate(entries: Any[], sys?: SysInfo, branch: Any[] = [], mod
 		}
 		return { O, c: estN > 0 ? clamp((N.real - O) / estN, C_MIN, C_MAX) : C0, real: N.real, est: estN, source: estN > 0 ? "usage" : "default", oSource };
 	};
-	return fit(model || [...resp].reverse().find((r) => r.key)?.key || "", true);
+	let lastRespKey = "";
+	for (let i = resp.length - 1; i >= 0; i--) if (resp[i].key) { lastRespKey = resp[i].key; break; }
+	return fit(model || lastRespKey, true);
 }
 
 /** The model family a model id belongs to, by the vendor names model ids carry (null: not recognised). */
@@ -808,6 +860,10 @@ export function selectPlan(q: ReturnType<typeof plan>, o: PlanOpts): PlanResult 
 	const a = o.cutAt === undefined ? q.a : q.a?.firstKeptEntryId === o.cutAt ? q.a : null;
 	if (a && !o.deferSummary && test(a, true)) return a;
 	if (!o.application && !o.foldsOnly && o.cutAt === undefined && q.c) return q.c;
+	// Warm double-rewrite guard: when a summary is already pending for this warm state (paying now or ready & deferred to turn_end),
+	// wait for the compaction instead of paying an extra warm fold rewrite that the summary will replace a few requests later,
+	// unless the unedited context is already at Pi's compaction room.
+	if (o.application && law.pWarm >= 0.5 && !q.f.atRoomUnedited && (q.c !== null || (a !== null && o.deferSummary))) return null;
 	return test(q.f) ? q.f : null;
 }
 

@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cacheActivity, lastMessageMs, lastPrompt, modelKey, payloadRetention, refused, ttlFor, type ColdInfo } from "./cache.ts";
-import { agentDir, curve, describe, lawPrices, loadStats, pWarm, record, sample, statsPath, GAP_EDGES, type Entry } from "./learn.ts";
+import { agentDir, curve, describe, lawPrices, loadStats, pWarm, record, sample, statsPath, writeJsonAtomic, GAP_EDGES, type Entry } from "./learn.ts";
 import { repairPayload } from "./guard.ts";
 import { candidateOf, decideEdits, checkEdits, clock, decideRun, inRunClock, requestBranch, want, decideTurnEnd, grow, headOf, planOpts, readyOf, rentOf, runPlanOf, scaleOf, unusedOf, valvePlanOf, SUMMARY_CUSTOM, type Artifact, type Avail, type Env, type Learned } from "./core.ts";
 import { fmtK, Stats, noticeDesc, noticeText, type NoticeAction, type NoticeData, type ZipControl } from "./notice.ts";
@@ -400,7 +400,7 @@ export class Zip implements ZipControl {
 		this.sticky ??= read();
 		if (set && this.sticky[key] !== set) {
 			this.sticky = { ...read(), [key]: set };
-			attempt(() => (mkdirSync(dirname(path), { recursive: true }), writeFileSync(path, JSON.stringify(this.sticky))), undefined);
+			writeJsonAtomic(path, this.sticky);
 		}
 		return this.sticky[key];
 	}
@@ -816,7 +816,9 @@ export class Zip implements ZipControl {
 		if (typeof ctx?.compact !== "function") return "no ctx.compact";
 		if (typeof ctx?.abort !== "function") return "no ctx.abort"; // what cancels a compaction another handler holds up
 		// another extension's compaction is the newest an extension supplied (its handler would run for pi-zip's too); an older one, from an extension since removed, says nothing
-		if (foreignCompaction(branch.filter((en: Any) => en?.type === "compaction" && en.fromHook).at(-1))) return "another extension's compaction is the newest in this branch";
+		let lastHookComp: Any;
+		for (let i = branch.length - 1; i >= 0; i--) if (branch[i]?.type === "compaction" && branch[i].fromHook) { lastHookComp = branch[i]; break; }
+		if (foreignCompaction(lastHookComp)) return "another extension's compaction is the newest in this branch";
 		if (!idleOf(ctx)) return "not idle"; // compact() aborts whatever runs first: only ever called while Pi is idle
 		if (branch[branch.length - 1]?.type === "compaction") return "already compacted";
 		if (!piCanCompact(pre, keepRecentTokensFor(attempt(() => this.pi.getSettings?.(), undefined), ctx?.model))) return "nothing to compact";
@@ -1204,11 +1206,14 @@ export class Zip implements ZipControl {
 		return u ? { summaryUsage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite } } : {};
 	}
 
-	/** Settle writes pending artifact records and prepares another return in every mode. */
+	/** Settle writes pending artifact records and prepares another return: TUI may start at once or arm a timer; non-TUI
+	 *  (print/json/rpc sub-agents) arms only an unref'd future pause timer so short-lived processes never launch speculative calls
+	 *  milliseconds before shutdown aborts them. */
 	async settle(e: Any, ctx: Any): Promise<Any> {
 		this.inRun = false;
 		const recs = this.drafts();
-		this.want("settle", ctx, undefined, e.context.contextEntries);
+		if (ctx?.mode === "tui") this.want("settle", ctx, undefined, e.context.contextEntries);
+		else this.want("timer", ctx, undefined, e.context.contextEntries, true);
 		this.armDoor(ctx, false); // a summary ready now was priced by this run's last turn_end at this P(warm): the next change decides
 		return recs.length ? { entries: [...e.entries, ...recs] } : undefined;
 	}
@@ -1332,7 +1337,8 @@ export class Zip implements ZipControl {
 			const fresh = this.collectSteer(e); // marked before anything is validated: a steering message is part of its turn
 			const out = await this.onTurnEnd(e, ctx);
 			const previousRent = rentOf(this.branch(ctx));
-			const recs = [...this.drafts(), ...(this.rent !== previousRent ? [{ type: "custom", customType: "pi-zip/rent", data: { rent: this.rent } }] : [])]; // summaries recorded during the run, after the turn's edits (a compaction goes first)
+			const compacted = (out?.entries ?? []).some((d: Any) => d?.type === "compaction");
+			const recs = [...this.drafts(), ...(this.rent !== (compacted ? 0 : previousRent) ? [{ type: "custom", customType: "pi-zip/rent", data: { rent: this.rent } }] : [])]; // summaries recorded during the run, after the turn's edits (a compaction goes first)
 			if (!fresh.length && !recs.length) return out;
 			if (fresh.length) this.ledger({ type: "steer", ids: fresh });
 			return { entries: [...(out?.entries ?? e.entries), ...(fresh.length ? [{ type: "custom", customType: STEER_CUSTOM, data: { ids: fresh } }] : []), ...recs] };

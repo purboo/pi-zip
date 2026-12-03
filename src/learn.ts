@@ -1,7 +1,7 @@
 // What the prompt cache costs and how long it lives, learned from the provider's own usage reports. Counts only, never content.
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { type Any, clamp } from "./util.ts";
 
 /** explicit: the provider reports cacheWrite (a write premium, Anthropic style); automatic: it never does (prefix cache, writes cost input). */
@@ -88,6 +88,34 @@ export function sample(expect: number, cacheRead: number, total = Infinity, edit
 	return total >= expect && (!edited || cls === "automatic") ? false : null;
 }
 
+const STALE_TMP_MS = 300_000;
+const cleanedPaths = new Set<string>();
+
+/** Atomic JSON write via temp file + rename, removing the temp file on failure and sweeping stale `*.tmp` siblings once per path. */
+export function writeJsonAtomic(path: string, value: unknown): void {
+	const dir = dirname(path), base = basename(path);
+	const tmp = `${path}.${process.pid}.${Date.now().toString(36)}.tmp`;
+	try {
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(tmp, JSON.stringify(value));
+		renameSync(tmp, path);
+	} catch {
+		try { unlinkSync(tmp); } catch {}
+		return;
+	}
+	if (!cleanedPaths.has(path)) {
+		cleanedPaths.add(path);
+		const cutoff = Date.now() - STALE_TMP_MS;
+		try {
+			for (const name of readdirSync(dir)) {
+				if (!name.startsWith(`${base}.`) || !name.endsWith(".tmp")) continue;
+				const full = join(dir, name);
+				try { if (statSync(full).mtimeMs < cutoff) unlinkSync(full); } catch {}
+			}
+		} catch {}
+	}
+}
+
 /** Fold one response into the stats (re-read, update, atomic write: concurrent sessions share the file). Returns the model's entry. */
 export function record(key: string, u: { explicit: boolean; total: number; gapS?: number; alive?: boolean | null; call?: { ms: number; tokens: number } }, path = statsPath()): Entry {
 	const f = loadStats(path);
@@ -111,12 +139,7 @@ export function record(key: string, u: { explicit: boolean; total: number; gapS?
 		// entries of other models with no survival sample (n = 0: only a class, from a model tried once) are dropped, except an explicit
 		// class or measured call time: another live process may rely on them; the model being recorded keeps its own, so its class survives a restart while it is in use
 		for (const [k, x] of Object.entries(f.models)) if (k !== key && !(x.n > 0) && x.cls !== "explicit" && !x.call) delete f.models[k];
-		try {
-			mkdirSync(dirname(path), { recursive: true });
-			const tmp = `${path}.${process.pid}.tmp`;
-			writeFileSync(tmp, JSON.stringify(f));
-			renameSync(tmp, path);
-		} catch {}
+		writeJsonAtomic(path, f);
 	}
 	return e;
 }

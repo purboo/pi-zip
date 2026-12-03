@@ -343,4 +343,35 @@ describe("core: decide", () => {
 		expect(want({ ...x, at: "settle", plan: () => p })?.start).toBe(x.now);
 		expect(want({ ...x, plan: () => null })).toBeNull();
 	});
+	test("warm double-rewrite guard: suppresses warm folds when a summary is paying or ready & deferred, but keeps cold folds and room emergencies", () => {
+		// Enough prose + old tool outputs so both q.f (warm fold) and q.c (warm summary) pay with high accumulated rent.
+		const entries = [U("u1", "one"), AX("a1", 200_000), A("c1a", ["t1"]), R("r1", "t1", 120_000), U("u2", "two"), A("a2"), U("u3", "three"), A("a3"), U("u4", "four")];
+		const mkOpts = (pWarm: number, model: Any = MODEL, rent = 1e8) => (cutAt?: string, foldsOnly?: boolean, ready?: readonly string[]) => {
+			const r = planOpts(entries, [], env({ model }), lam({ model, g: 500 }), false, pWarm, false, cutAt, foldsOnly, ready);
+			r.o.rent = rent;
+			r.o.scale = UNIT;
+			return r;
+		};
+		// Warm + summary paying now (unready): suppress warm fold rewrite, still request background production, keep accumulating rent.
+		const warmUnready = decideEdits({ at: "turn_end", justEdited: false, pWarm: 1, ready: [], entries, opts: mkOpts(1) });
+		expect(warmUnready.produce?.cutIdx).not.toBeNull();
+		expect(warmUnready.p).toBeNull();
+		expect(warmUnready.rentNext).toBeGreaterThan(1e8);
+		const key = warmUnready.produce!.firstKeptEntryId!;
+		// Warm + summary already ready, deferred on run start: suppress warm fold on req0 so turn_end compacts in one rewrite.
+		const warmDeferred = decideEdits({ at: "run", justEdited: false, pWarm: 1, ready: [{ key, running: false }], entries, opts: mkOpts(1) });
+		expect(warmDeferred.p).toBeNull();
+		expect(warmDeferred.produce).toBeNull();
+		// Warm + summary ready at turn_end: compaction applies immediately.
+		const warmTake = decideEdits({ at: "turn_end", justEdited: false, pWarm: 1, ready: [{ key, running: false }], entries, opts: mkOpts(1) });
+		expect(warmTake.p?.firstKeptEntryId).toBe(key);
+		// Cold (pWarm = 0) + summary unready/deferred: folds STILL apply immediately on req0 (saves w * D on a dead cache).
+		const coldUnready = decideEdits({ at: "run", justEdited: false, pWarm: 0, ready: [], entries, opts: mkOpts(0) });
+		expect(coldUnready.p?.folds.length).toBeGreaterThan(0);
+		expect(coldUnready.produce?.cutIdx).not.toBeNull();
+		// Warm + at Pi's compaction room (atRoomUnedited): guard steps aside so folds can keep the request under room.
+		const tight = { ...MODEL, contextWindow: 100_000 };
+		const warmRoom = decideEdits({ at: "run", justEdited: false, pWarm: 1, ready: [], entries, opts: mkOpts(1, tight) });
+		expect(warmRoom.p?.folds.length).toBeGreaterThan(0);
+	});
 });

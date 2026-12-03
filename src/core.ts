@@ -157,8 +157,12 @@ export function planOpts(entries: Any[], branch: Any[], env: Env, lam: Learned, 
 
 /** The branch owns rent; every compaction is a rewrite, including one supplied by Pi or another extension. */
 export function rentOf(branch: Any[]): number {
-	const latest = [...branch].reverse().find((e) => e?.customType === "pi-zip/rent" || e?.type === "compaction");
-	return latest?.type === "custom" ? latest.data?.rent ?? 0 : 0;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const e = branch[i];
+		if (e?.type === "compaction") return 0;
+		if (e?.customType === "pi-zip/rent") return e.data?.rent ?? 0;
+	}
+	return 0;
 }
 
 /** A summary a plan may take: produced and ready (`running` false), or still being written. */

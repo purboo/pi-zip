@@ -1,9 +1,9 @@
 // Learned cache survival and regime class (learn.ts): counts only, monotone in the gap, censoring, forgetting, persistence.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe as describeSurvival, HALF_LIFE, loadStats, pWarm, record, sample } from "../src/learn.ts";
+import { describe as describeSurvival, HALF_LIFE, loadStats, pWarm, record, sample, writeJsonAtomic } from "../src/learn.ts";
 
 const tmpFile = () => join(tmpdir(), `pi-zip-surv-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
 
@@ -126,6 +126,30 @@ describe("learned cache survival", () => {
 		// an entry with samples is never dropped
 		record("y/other", { explicit: false, total: 60_000, gapS: 365, alive: false }, path);
 		expect(Object.keys(loadStats(path).models).sort()).toEqual(["explicit/once", "x/used", "y/other"]);
+	});
+
+	test("writeJsonAtomic sweeps stale sibling .tmp files (>5 min old) while keeping fresh ones", () => {
+		const dir = join(tmpdir(), `pi-zip-atomic-${process.pid}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(dir, { recursive: true });
+		try {
+			const target = join(dir, "cache-survival.json");
+			const stale = `${target}.111.tmp`;
+			const fresh = `${target}.222.tmp`;
+			const other = join(dir, "other.999.tmp");
+			writeFileSync(stale, "");
+			writeFileSync(fresh, "");
+			writeFileSync(other, "");
+			const old = new Date(Date.now() - 600_000);
+			utimesSync(stale, old, old);
+			utimesSync(other, old, old);
+			writeJsonAtomic(target, { v: 1, models: {} });
+			expect(JSON.parse(readFileSync(target, "utf8"))).toEqual({ v: 1, models: {} });
+			expect(existsSync(stale)).toBe(false);
+			expect(existsSync(fresh)).toBe(true);
+			expect(existsSync(other)).toBe(true);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
 

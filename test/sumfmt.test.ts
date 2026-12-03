@@ -2,7 +2,7 @@
 // mechanical lists, short fold text, JSON key fields. Synthetic sessions only.
 import { describe, expect, test } from "bun:test";
 import { buildBlocks, toolCallIndex } from "../src/plan.ts";
-import { cmdLabel, distinctLines, handleFor, jsonKeyFields, keyTexts, makePlaceholder, makePlaceholderFor, sharedCdDirs, shortArgs, strippableCdDirs } from "../src/placeholder.ts";
+import { cmdLabel, codeLabel, distinctLines, handleFor, jsonKeyFields, keyTexts, makePlaceholder, makePlaceholderFor, sharedCdDirs, shortArgs, strippableCdDirs } from "../src/placeholder.ts";
 import { BUDGET, buildCut, handleRowsOf, INDEX_TOKENS, skeleton, TABLE_ROWS } from "../src/summary.ts";
 import { A, type Any, U } from "./helpers.ts";
 
@@ -287,6 +287,39 @@ describe("single-line JSON outputs (2026-10-10 item 1)", () => {
 
 	test("deterministic", () => {
 		expect(jsonKeyFields(one)).toEqual(jsonKeyFields(one));
+	});
+});
+
+describe("code-tool labels and other-calls deduplication", () => {
+	test("codeLabel / shortArgs({ code }) shows invoked tools and distinguishing gist instead of boilerplate JSON", () => {
+		const s1 = "const R = '/home/user/repo';\nconst [a, b] = await Promise.all([\n  tools.bash({ command: 'git status' }),\n  tools.subagents({ action: 'status', wid: 'W1' }),\n]);\ntext(['=== LAND UX-053 ===', a, b].join('\\n'));\n";
+		const s2 = "const R = '/home/user/repo';\n// verify parser perf\nconst out = await tools.read({ path: 'src/parser.ts' });\ntext(out);\n";
+		expect(shortArgs({ code: s1 })).toBe("[bash,subagents] LAND UX-053");
+		expect(shortArgs({ code: s2 })).toBe("[read] verify parser perf");
+		expect(codeLabel("const R = '/srv/a';\nconst x = await tools.bash({ command: 'ls -la' });\ntext(x);")).toContain("[bash]");
+		expect(codeLabel("const R = '/srv/a';\nconst x = await tools.bash({ command: 'ls -la' });\ntext(x);")).toContain("ls -la");
+		expect(shortArgs({ code: s1 })).not.toContain('{"code":');
+		expect(shortArgs({ code: s1 })).not.toBe(shortArgs({ code: s2 }));
+	});
+
+	test("Other tool calls does not duplicate handles already listed in Folded outputs, while keeping non-table calls and full handle recall", async () => {
+		const entries: Any[] = [U("u1", "go")];
+		const script = (tag: string) => `const R = '/repo';\n// ${tag}\nawait tools.bash({ command: '${tag}' });`;
+		// Large output -> appears in ## Folded outputs, so skipped in ## Other tool calls
+		entries.push(tcall("cm1", "codemode", { code: script("check alpha") }), tres("cm1", "codemode", "line\n".repeat(400) + "alpha done"));
+		// Small output (below foldMin) -> NOT in ## Folded outputs, so kept in ## Other tool calls
+		entries.push(tcall("cm2", "codemode", { code: script("check beta") }), tres("cm2", "codemode", "beta ok"));
+		entries.push(A("e"));
+		const t = await cutOf(entries);
+		const hBig = handleFor("r-cm1"), hSmall = handleFor("r-cm2");
+		expect(sec(t, "## Folded outputs")).toContain(hBig);
+		expect(sec(t, "## Folded outputs")).toContain("[bash] check alpha");
+		expect(sec(t, "## Other tool calls")).not.toContain(hBig);
+		expect(sec(t, "## Other tool calls")).toContain(hSmall);
+		expect(sec(t, "## Other tool calls")).toContain("[bash] check beta");
+		const handles = new Set(handleRowsOf(t).map((r) => r.handle));
+		expect(handles.has(hBig)).toBe(true);
+		expect(handles.has(hSmall)).toBe(true);
 	});
 });
 

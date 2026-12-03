@@ -281,7 +281,9 @@ async function rig(setup: (sm: SessionManager) => void = populate, opts: RigOpts
 		if (order === "1.2") busy = true;
 		const r = order === "1.2"
 			? await runner.emit({ type: "before_agent_start", messageType: "user", prompt: text, systemPromptOptions: { cwd: CWD } } as Any)
-			: await runner.emitBeforeAgentStart(text, undefined, { cwd: CWD } as Any);
+			: runner.emitBeforeAgentStart.length === 2
+				? await (runner.emitBeforeAgentStart as Any)({ messageType: "user", prompt: text }, { cwd: CWD })
+				: await runner.emitBeforeAgentStart(text, undefined, { cwd: CWD } as Any);
 		await o.afterStart?.();
 		busy = !o.fail;
 		if (!o.fail) await runner.emit({ type: "agent_start" } as Any);
@@ -1799,10 +1801,27 @@ for (const order of ORDERS) describe(`the idle door: a ready summary goes in whi
 		await opened.shutdown();
 	});
 
-	test("without the TUI (RPC: a sub-agent) no idle door: Pi refuses a prompt sent while it compacts, the TUI queues it", async () => {
-		const { r } = await coldRig({ tui: false }); // after a run of this process, as in the TUI
+	test("without the TUI (RPC: a sub-agent) no idle door and no speculative settle summary before shutdown", async () => {
+		// Non-TUI settle must not launch an immediate speculative summary right before process exit (avoids lost:shutdown waste).
+		const sub = await rig(undefined, { file: shiftedFile(240 * 60_000, 9000), tui: false, native: true, idle: true, start: true });
+		await sub.settle();
+		await sub.runner.emit({ type: "agent_end", messages: [] } as Any);
+		await sleep(150);
+		expect(sub.narrativeCalls.length, "non-TUI settle launches no immediate speculative call").toBe(0);
+		await sub.shutdown();
+		expect(sub.sm.getBranch().filter((e: Any) => e.customType === "pi-zip/summary" && e.data?.lost === "shutdown")).toHaveLength(0);
+		// Even when a ready summary already exists on the branch (produced during a run), non-TUI opens no idle door.
+		const ready = await rig(undefined, { file: shiftedFile(240 * 60_000, 9000), tui: false, native: true, idle: true, start: false });
+		await ready.prompt("trigger background production");
+		sendPrompt(ready.sm, "trigger background production");
+		await ready.request();
+		await sleep(150);
+		expect(ready.narrativeCalls.length).toBe(1);
+		await ready.settle();
+		await ready.runner.emit({ type: "agent_end", messages: [] } as Any);
 		await sleep(1_300);
-		expect(r.compactCalls.n, "no idle door without the TUI").toBe(0);
+		expect(ready.compactCalls.n, "no idle door without the TUI").toBe(0);
+		await ready.shutdown();
 	});
 
 	test("with the idle door off nothing goes in while idle (PI_ZIP_IDLE_DOOR=0)", async () => {
@@ -2712,8 +2731,9 @@ describe("a relay keeps the session on one account: metadata.user_id", () => {
 // no-UI behaviour moves, and each move is justified in its commit: 0.3.1's (0907ceea..., 0.3.0's decisions with 0.3.1's format, where
 // these scenarios waited for their summaries in line) became this one when 0.4.0 stopped waiting.
 describe("no UI (pi -p, json): the requests and the session of three scenarios hash to a recorded digest", () => {
-	// Explicit UTC labels change the rendered text and its token estimates (previous digest: f6d9629b3c18c8a4101cfd5d92bc94b1).
-	const NOUI_DIGEST = "eae5cd5dd4fadc70636e07bf5bdb9ce6"; // R5_PRINT_DIGEST=1 prints it (0.3.1: 0907ceeacca2be4a8b8f684dd6a47a96)
+	// Warm double-rewrite guard (suppress warm folds when a summary is paying/deferred), non-TUI settle avoiding immediate calls before exit,
+	// and omitting redundant post-compaction pi-zip/rent:0 entries (previous digest: eae5cd5dd4fadc70636e07bf5bdb9ce6).
+	const NOUI_DIGEST = "84cd021d14dc3373a1c6261323a64354"; // R5_PRINT_DIGEST=1 prints it (0.4.15: eae5cd5dd4fadc70636e07bf5bdb9ce6)
 	const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 	const shifted = (agoMs: number, prose: number) => {
 		const sm = SessionManager.inMemory(CWD);
