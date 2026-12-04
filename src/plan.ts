@@ -214,8 +214,31 @@ function sysOf(msgs: Any[]): number {
 	const s = collapseSystem(msgs);
 	return s ? sysEst({ text: [textOf(s.content), ...Object.values<string>(s.sections ?? {})].filter((x) => x).join("\n\n"), tools: s.toolsAdded ?? [] }) : -1;
 }
+/** Index of the first compaction on `branch` whose `firstKeptEntryId` has no conversation entry before it
+ *  (earlier history was sliced off, e.g. a promoted fork branch), or -1. Pi never writes a compaction with
+ *  nothing before `firstKeptEntryId`, so entries before such a compaction ran with omitted history. */
+function slicedCompactionIdx(branch: Any[]): number {
+	let firstConv = -1;
+	for (let i = 0; i < branch.length; i++) {
+		const e = branch[i];
+		if (!e) continue;
+		if (e.type === "compaction") {
+			if (typeof e.firstKeptEntryId === "string" && firstConv >= 0) {
+				const fki = branch.findIndex((x, j) => j < i && x?.id === e.firstKeptEntryId);
+				if (fki >= 0 && fki <= firstConv) return i;
+			}
+			return -1;
+		}
+		if (firstConv < 0 && ((e.type === "message" && e.message?.role !== "system") || e.type === "custom_message" || e.type === "branch_summary")) {
+			firstConv = i;
+		}
+	}
+	return -1;
+}
+
 /** The session's first response from model `key` on the branch: its prompt, the content before it and the system state it was sent with. */
-function firstRequest(branch: Any[], key: string): { real: number; est: number; S: number } | null {
+function firstRequest(branch: Any[], key: string, slicedAt = slicedCompactionIdx(branch)): { real: number; est: number; S: number } | null {
+	if (slicedAt >= 0) return null;
 	const sys: Any[] = [];
 	let est = 0;
 	for (const e of branch) {
@@ -237,11 +260,11 @@ function firstRequest(branch: Any[], key: string): { real: number; est: number; 
 /** chars/4 of the context the request behind the response `id` carried, rebuilt from the branch the way Pi projects it: the newest
  *  compaction before the response, the entries it keeps, everything after it, and the edits persisted before the response, plus the
  *  edits of a run plan persisted right after it (their commit entry says the response itself carried them). null: `id` is not on the
- *  branch. Used when a compaction written after the response (Pi's own, another extension's) removed that request's content from the
- *  projection, so the projection cannot say what the response measured. */
-function requestEst(branch: Any[], id: string): number | null {
+ *  branch (or ran before a sliced compaction whose earlier history is absent). Used when a compaction written after the response
+ *  (Pi's own, another extension's) removed that request's content from the projection, so the projection cannot say what the response measured. */
+function requestEst(branch: Any[], id: string, slicedAt = slicedCompactionIdx(branch)): number | null {
 	const at = branch.findIndex((e) => e?.id === id);
-	if (at < 0) return null;
+	if (at < 0 || (slicedAt >= 0 && at < slicedAt)) return null;
 	const pre = branch.slice(0, at);
 	const edit = new Map<string, Any>();
 	for (const e of pre) if (e?.type === "context_edit") edit.set(e.targetId, e.replacement);
@@ -353,20 +376,39 @@ export function calibrate(entries: Any[], sys?: SysInfo, branch: Any[] = [], mod
 		return d;
 	};
 
+	const slicedAt = branch.length ? slicedCompactionIdx(branch) : -1;
 	const fit = (want: string, transfer: boolean): Scale => {
 		const mine = (r: Resp | undefined): r is Resp => !!r && (!want || !r.key || r.key === want);
 		// evidence for O, the newest wins (it needs the smallest correction for system changes since)
-		const ev: { at: number; O: number; S: number; src: Scale["oSource"] }[] = [];
-		const f = branch.length ? firstRequest(branch, want) : head ? null : resp.find(mine); // the session's first request
-		if (f && opening(f)) ev.push({ at: -1, O: f.real - C0 * f.est, S: "S" in f ? f.S : sAt(f.nSys), src: "first" });
+		const ev: { at: number; O: number; S: number; src: Scale["oSource"]; est?: number }[] = [];
+		const f = branch.length ? firstRequest(branch, want, slicedAt) : head ? null : resp.find(mine); // the session's first request
+		if (f && opening(f)) ev.push({ at: -1, O: f.real - C0 * f.est, S: "S" in f ? f.S : sAt(f.nSys), src: "first", est: f.est });
 		const ci = resp.findIndex((r, i) => i >= sysAt && mine(r)), cur = resp[ci]; // the first response sent with the current system prompt and tools
 		// its content as its request carried it: edits persisted after it (a model switch, say, then a run plan's folds) are in `est`
 		const curEst = cur ? cur.est + addBack(ci, false) : 0;
-		if (cur && (!head || afterHead(cur)) && opening({ real: cur.real, est: curEst })) ev.push({ at: ci, O: cur.real - C0 * curEst, S, src: "first" });
+		if (cur && (!head || afterHead(cur)) && opening({ real: cur.real, est: curEst })) ev.push({ at: ci, O: cur.real - C0 * curEst, S, src: "first", est: curEst });
 		if (head) {
 			// Only the first response after a compaction can measure its rewritten prefix.
 			const i = resp.findIndex((r) => afterHead(r)), r = resp[i], prev = resp[i - 1];
 			if (mine(r) && r.read > 0 && r.read < 0.8 * r.real && (!prev || r.read < 0.8 * prev.real)) ev.push({ at: i, O: r.read, S: sAt(r.nSys), src: "summary" });
+		}
+		// Drop any "first" O candidate that provably contradicts a later response of the same model:
+		// for any c_f, c_r in [C_MIN, C_MAX], O_first = O + (c_f - C0) * f.est <= (r.real - C_MIN * r.est) + (C_MAX - C0) * f.est.
+		// Catches truncated/sliced branches without a compaction anchor and unrecorded system/tool shrinkage so OLS can recover O.
+		for (let k = ev.length - 1; k >= 0; k--) {
+			const e = ev[k];
+			if (e.src !== "first") continue;
+			const slack = (C_MAX - C0) * (e.est ?? 0);
+			const bad = resp.some((r, i) => {
+				if (i <= e.at || !mine(r)) return false;
+				const Sr = sAt(r.nSys);
+				// System additions can only raise O (never lower it); only apply R0*dS downward when S shrank.
+				const Omin = Math.max(0, e.O + (e.S >= 0 && Sr >= 0 && Sr < e.S ? R0 * (Sr - e.S) : 0));
+				const known = !head || afterHead(r);
+				const maxO = known ? r.real - C_MIN * (r.est + addBack(i, true)) : r.real;
+				return Omin > maxO + slack;
+			});
+			if (bad) ev.splice(k, 1);
 		}
 		// When no direct O evidence (opening request or warm compaction cacheRead) exists, recover O from >= 3 responses
 		// of this model in the current system epoch via ordinary least squares (real = O + c * est).
@@ -422,7 +464,7 @@ export function calibrate(entries: Any[], sys?: SysInfo, branch: Any[] = [], mod
 		let estN = N.est;
 		const cutLater = !!head && !afterHead(N);
 		const later = edits.filter((x) => x.at > N.at);
-		const rebuilt = cutLater && !!N.id ? requestEst(branch, N.id) : null; // what its request carried: the compaction after it removed that from the projection
+		const rebuilt = cutLater && !!N.id ? requestEst(branch, N.id, slicedAt) : null; // what its request carried: the compaction after it removed that from the projection
 		if (rebuilt !== null && rebuilt > 0) estN = rebuilt;
 		else if (later.length || cutLater) {
 			// carried (a run plan): the prompt shrank, or a read stopped early; a cache miss alone (no read at all) proves nothing. The

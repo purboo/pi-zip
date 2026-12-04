@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.17
+
+- Calibration (`calibrate()`) now detects sliced/promoted fork branches whose history before the first compaction's
+  `firstKeptEntryId` was omitted (such as promoted `pi-aside` windows): pre-compaction parent responses are no longer
+  misclassified by `firstRequest()` as opening requests or mis-rebuilt by `requestEst()`, preventing stale parent
+  prompt sizes from locking `O` high, clamping `c` to `C_MIN`, or leaking across model switches.
+- Added a physical consistency check on `"first"` `O` candidates against later same-model responses so impossible
+  opening-request `O` values (from unanchored truncated branches or unrecorded mid-session system/tool shrinkage)
+  yield cleanly to multi-point OLS (`oSource: "affine"`).
+
 ## 0.4.16
 
 - Non-TUI sessions (`print`, `json`, `rpc`) no longer start an immediate speculative summary at `agent_end` when a run

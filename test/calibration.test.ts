@@ -605,6 +605,81 @@ describe("calibrate: the request behind a response (compactions, who carried whi
 		expect(Math.abs(cal.c - 1.19)).toBeLessThan(0.02);
 	});
 
+	test("sliced fork branch (starting at compaction's firstKeptEntryId): pre-compaction parent usage does not poison O, c, or model transfer", () => {
+		const T = Date.parse("2026-12-03T06:00:00Z");
+		const sumText = "s".repeat(48_000);
+		// Entries kept from parent compaction: u0 is firstKeptEntryId; a0 ran in parent with 258K prompt before history was sliced off.
+		const u0 = at(U("u0", "kept prompt"), T - 20_000);
+		const a0 = at(A("a0", ["c0"]), T - 19_000);
+		Object.assign(a0.sourceEntry.message, { provider: "p", model: "m-a", stopReason: "stop", usage: { input: 258_858, cacheRead: 0, cacheWrite: 0, output: 200 } });
+		const r0 = R("r0", "c0", 12_000);
+		const comp = { sourceEntry: { id: "cmp", type: "compaction", firstKeptEntryId: "u0", timestamp: new Date(T).toISOString(), summary: sumText, details: { by: "pi-zip" } }, messages: [{ role: "compactionSummary", summary: sumText, tokensBefore: 265_000, timestamp: T }] };
+		const meta = [
+			{ type: "model_change", id: "mc", parentId: null, provider: "p", modelId: "m-a" },
+			{ type: "thinking_level_change", id: "tl", parentId: "mc", thinkingLevel: "high" },
+		];
+		// Turn 0 right after promotion (no post-compaction responses yet): neither firstRequest (258K) nor requestEst (C_MAX) poisons the scale.
+		const t0Entries = [comp, u0, a0, r0];
+		const t0Branch = [...meta, u0.sourceEntry, a0.sourceEntry, r0.sourceEntry, comp.sourceEntry];
+		const t0 = calibrate(t0Entries, { text: "x".repeat(40_000), tools: TOOLS }, t0Branch, "p/m-a");
+		expect(t0).toMatchObject({ oSource: "default", source: "default", c: C0 });
+		expect(t0.O).toBeLessThan(30_000);
+
+		// Once >= 3 post-compaction zero-read responses arrive, OLS recovers true O (24K) and c (1.7) instead of locking O = 258K / c = C_MIN.
+		const after = [
+			at(U("u1", "step 1"), T + 1_000), at(A("a1", ["c1"]), T + 2_000), R("r1", "c1", 24_000),
+			at(U("u2", "step 2"), T + 3_000), at(A("a2", ["c2"]), T + 4_000), R("r2", "c2", 28_000),
+			at(U("u3", "step 3"), T + 5_000), at(A("a3", ["c3"]), T + 6_000), R("r3", "c3", 32_000),
+			at(U("u4", "step 4"), T + 7_000), at(A("a4"), T + 8_000),
+		];
+		const fullEntries = [comp, u0, a0, r0, ...after];
+		provider(fullEntries, 24_000, 1.7, ["a1", "a2", "a3", "a4"], () => 0);
+		as(fullEntries, ["a1", "a2", "a3", "a4"], "p", "m-a");
+		const fullBranch = [...t0Branch, ...after.map((x) => x.sourceEntry)];
+		const cal = calibrate(fullEntries, undefined, fullBranch, "p/m-a");
+		expect(cal.oSource).toBe("affine");
+		expect(Math.abs(cal.O - 24_000)).toBeLessThan(300);
+		expect(Math.abs(cal.c - 1.7)).toBeLessThan(0.02);
+
+		// Cross-model switch on a sliced branch: a second model with 1 response does not inherit poisoned O = 258K from pre-compaction a0.
+		const switchedEntries = [comp, u0, a0, r0, at(U("u1b", "switched"), T + 1_000), at(A("a1b"), T + 2_000)];
+		provider(switchedEntries, 26_000, 1.5, ["a1b"], () => 0);
+		as(switchedEntries, ["a1b"], "q", "m-b");
+		const switchedBranch = [...t0Branch, switchedEntries[4].sourceEntry, switchedEntries[5].sourceEntry];
+		const sw = calibrate(switchedEntries, { text: "x".repeat(40_000), tools: TOOLS }, switchedBranch, "q/m-b");
+		expect(sw.oSource).toBe("default");
+		expect(sw.O).toBeLessThan(30_000);
+	});
+
+	test("physical consistency guard: an impossible first-request O (e.g. unanchored truncation or unrecorded tool removal) yields to OLS, without false positives", () => {
+		const T = Date.parse("2026-12-03T07:00:00Z");
+		// No compaction anchor at all, yet firstRequest carries 180K while later responses of the same model run at true O = 22K, c = 1.4.
+		const badFirst = [at(U("u0", "hi"), T), at(A("a0"), T + 1_000)];
+		Object.assign(badFirst[1].sourceEntry.message, { provider: "p", model: "m", stopReason: "stop", usage: { input: 180_000, cacheRead: 0, cacheWrite: 0, output: 100 } });
+		const comp = { sourceEntry: { id: "cmp", type: "compaction", timestamp: new Date(T + 5_000).toISOString(), summary: "s".repeat(20_000), details: {} }, messages: [{ role: "compactionSummary", summary: "s".repeat(20_000), tokensBefore: 0, timestamp: T + 5_000 }] };
+		const e = [
+			comp,
+			at(U("u1", "a"), T + 6_000), at(A("a1", ["c1"]), T + 7_000), R("r1", "c1", 20_000),
+			at(U("u2", "b"), T + 8_000), at(A("a2", ["c2"]), T + 9_000), R("r2", "c2", 24_000),
+			at(U("u3", "c"), T + 10_000), at(A("a3", ["c3"]), T + 11_000), R("r3", "c3", 28_000),
+			at(U("u4", "d"), T + 12_000), at(A("a4"), T + 13_000),
+		];
+		provider(e, 22_000, 1.4, ["a1", "a2", "a3", "a4"], () => 0);
+		as(e, ["a1", "a2", "a3", "a4"], "p", "m");
+		const branch = [...badFirst.map((x) => x.sourceEntry), comp.sourceEntry, ...e.slice(1).map((x) => x.sourceEntry)];
+		const cal = calibrate(e, undefined, branch, "p/m");
+		expect(cal.oSource).toBe("affine");
+		expect(Math.abs(cal.O - 22_000)).toBeLessThan(200);
+		expect(Math.abs(cal.c - 1.4)).toBeLessThan(0.02);
+
+		// No false positive on a genuine session whose opening turn has high density (c=3.5) and later turn has low density (c=0.6).
+		const legit = [U("u1", "x".repeat(4_000)), A("a1", ["c1"]), R("r1", "c1", 40_000), A("a2")];
+		const e0 = content(legit, 1), e1 = content(legit, 3);
+		Object.assign(legit[1].sourceEntry.message, { provider: "p", model: "m", stopReason: "stop", usage: { input: Math.round(25_000 + 3.5 * e0), cacheRead: 0, cacheWrite: 0, output: 100 } });
+		Object.assign(legit[3].sourceEntry.message, { provider: "p", model: "m", stopReason: "stop", usage: { input: Math.round(25_000 + 0.6 * e1), cacheRead: 0, cacheWrite: 0, output: 100 } });
+		expect(calibrate(legit, undefined, asBranch(legit), "p/m").oSource).toBe("first");
+	});
+
 	const as = (e: Any[], ids: string[], provider: string, model: string) => {
 		for (const x of e) if (ids.includes(x.sourceEntry.id)) Object.assign(x.sourceEntry.message, { provider, model });
 		return e;
