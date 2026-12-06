@@ -16,7 +16,7 @@ prompt +60s
 call npm 381
 call npm 100
 call cat 1K
-call npm 13.4K
+call npm 14K
 say 372
 prompt +1h
 say 100

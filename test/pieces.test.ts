@@ -6,7 +6,7 @@ import { repairPayload } from "../src/guard.ts";
 import { cacheActivity, detectCold, isColdByTtl, lastMessageMs, observedTier, payloadRetention, resolveTtl } from "../src/cache.ts";
 import { classifyRecoverability, isReadOnlyBash } from "../src/classify.ts";
 import { colorTail, fmtK, noticeText, renderNotice, splitDesc, type NoticeAction, type NoticeData } from "../src/notice.ts";
-import { clipMid, handleFor, makePlaceholder, makePlaceholderFor, outcomeHint, pickKeyLines, shortArgs } from "../src/placeholder.ts";
+import { clipMid, dedupAndPickLines, extractToc, handleFor, jsonKeyFields, makePlaceholder, makePlaceholderFor, outcomeHint, PH_MAX_CHARS, pickKeyLines, shortArgs, unwrapEnvelope } from "../src/placeholder.ts";
 import { buildBlocks, toolCallIndex } from "../src/plan.ts";
 import { A, type Any, fakeCtx, fakePi, R, startZip, U } from "./helpers.ts";
 import { branchOutputs, parseRange, recalledHandlesFromBranch, recallSections, resolveHandlesInBranch, searchOutputs, sliceRecall } from "../src/recall.ts";
@@ -371,45 +371,132 @@ describe("recall", () => {
 		expect(paged.text).toContain("or narrow the pattern, or pass one of the handles above with grep]");
 	});
 	test("a search pages by 8,000 characters by default (a recall by handle by 20,000); an explicit limit still wins", () => {
-		const big = [{ handle: "h1", tool: "bash", label: "bash x", text: Array.from({ length: 600 }, (_, i) => `error ${i} ` + "x".repeat(40)).join("\n") }];
+		const big = Array.from({ length: 45 }, (_, k) => ({
+			handle: `h${String(k).padStart(9, "0")}`,
+			tool: "bash",
+			label: `bash job-${k}`,
+			text: Array.from({ length: 20 }, (_, i) => `error ${k}-${i} ` + "x".repeat(160)).join("\n"),
+		}));
 		const s = searchOutputs(big, "error");
 		expect(s.chars).toBe(8000);
 		expect(s.text).toMatch(/\[chars 0-8000 of \d+\]/);
 		expect(s.text).toContain("call zip_recall again with offset=8000");
 		expect(searchOutputs(big, "error", { limit: 20_000 }).chars).toBe(20_000);
-		expect(sliceRecall(big[0].text, {}).body.length).toBe(20_000);
+		const huge = Array.from({ length: 600 }, (_, i) => `error ${i} ` + "x".repeat(40)).join("\n");
+		expect(sliceRecall(huge, {}).body.length).toBe(20_000);
 	});
 	test("a later page of a search sees the pool of its first page: an output that arrived in between does not shift the offsets", async () => {
 		const { registerRecallTool, searchPoolOf } = await import("../src/recall.ts");
 		let def: any;
 		registerRecallTool({ registerTool: (t: any) => (def = t) } as any, { onRecall: () => {} });
-		const lines = (tag: string) => Array.from({ length: 300 }, (_, i) => `hit ${tag} ${i} ` + "y".repeat(30)).join("\n");
-		const branch: any[] = [
-			{ type: "message", id: "u1", message: { role: "user", content: "go" } },
-			call("a1", "c1", "bash", { command: "one" }),
-			res("e1", "c1", "bash", lines("A")),
-			call("a2", "c2", "bash", { command: "two" }),
-			res("e2", "c2", "bash", lines("B")),
-		];
+		const lines = (tag: string) => Array.from({ length: 10 }, (_, i) => `hit ${tag} ${i} ` + "y".repeat(180)).join("\n");
+		const branch: any[] = [{ type: "message", id: "u1", message: { role: "user", content: "go" } }];
+		for (let i = 0; i < 28; i++) {
+			branch.push(call(`a${i}`, `c${i}`, "bash", { command: `run-${i}` }), res(`e${i}`, `c${i}`, "bash", lines(`B${i}`)));
+		}
 		const ctx = { sessionManager: { getBranch: () => branch } };
 		const p1 = await def.execute("t", { grep: "hit" }, undefined, undefined, ctx);
-		expect(p1.details.pool).toBe(2);
+		expect(p1.details.pool).toBe(28);
 		const whole = searchOutputs(branchOutputs(branch), "hit", { limit: 50_000 }).text;
 		// page 1 lands in the session, then a parallel call's output arrives before page 2
-		const r1 = res("e3", "c3", zipRecallName, p1.content[0].text);
-		branch.push(call("a3", "c3", zipRecallName, { grep: "hit" }), { ...r1, message: { ...r1.message, details: p1.details } });
-		branch.push(call("a4", "c4", "bash", { command: "three" }), res("e4", "c4", "bash", lines("C")));
-		expect(searchPoolOf(branch, "hit")).toBe(2);
+		const r1 = res("eRec", "cRec", zipRecallName, p1.content[0].text);
+		branch.push(call("aRec", "cRec", zipRecallName, { grep: "hit" }), { ...r1, message: { ...r1.message, details: p1.details } });
+		branch.push(call("aNew", "cNew", "bash", { command: "three" }), res("eNew", "cNew", "bash", lines("NEWEST")));
+		expect(searchPoolOf(branch, "hit")).toBe(28);
 		const p2 = await def.execute("t", { grep: "hit", offset: 8000 }, undefined, undefined, ctx);
-		expect(p2.content[0].text).toContain("over all 2 earlier tool outputs");
-		expect(p2.content[0].text).not.toContain("hit C");
+		expect(p2.content[0].text).toContain("over all 28 earlier tool outputs");
+		expect(p2.content[0].text).not.toContain("hit NEWEST");
 		const body = (t: string) => t.slice(t.indexOf("]\n", t.indexOf("[chars ")) + 2, t.lastIndexOf("\n[…"));
 		const bodyOf = (t: string) => t.slice(t.indexOf("\n") + 1);
 		expect(body(p1.content[0].text) + body(p2.content[0].text)).toBe(bodyOf(whole).slice(0, 16_000)); // pages join up exactly
 		// a new first page (no offset) searches everything again, including the new output
 		const fresh = await def.execute("t", { grep: "hit" }, undefined, undefined, ctx);
-		expect(fresh.details.pool).toBe(3);
-		expect(fresh.content[0].text).toContain("hit C");
+		expect(fresh.details.pool).toBe(29);
+		expect(fresh.content[0].text).toContain("hit NEWEST");
+	});
+	test("Gate G3 (M3): window-slices 45KB single-line JSON in grep without exploding, reaches depth 2,900+, filters by tool, and keeps Channel A byte-exact (I2)", () => {
+		const giantLine = JSON.stringify({ status: "fulfilled", value: "pad ".repeat(4000) + "NEEDLE_ALPHA_42: exact result\\nsecond line" + " tail ".repeat(4000) });
+		expect(giantLine.length).toBeGreaterThan(35_000);
+		// Channel A (no grep): byte-exact lossless reconstruction even with surrogate pairs
+		const withEmoji = "😀" + giantLine + "🚀";
+		let reassembled = "", off: number | null = 0;
+		while (off !== null) {
+			const pg = sliceRecall(withEmoji, { offset: off, limit: 11_111 });
+			reassembled += pg.body;
+			off = pg.nextOffset;
+		}
+		expect(reassembled).toBe(withEmoji);
+		// Channel B (grep on single 40KB line): window-sliced <= 420 chars + exact offset coordinate
+		const gr = sliceRecall(giantLine, { grep: "NEEDLE_ALPHA_42", handle: "abc1234567" });
+		expect(gr.matched).toBe(1);
+		expect(gr.body.length).toBeLessThanOrEqual(420);
+		expect(gr.body).toContain("NEEDLE_ALPHA_42");
+		expect(gr.body).toContain("handle=abc1234567 offset=");
+		// Blind search over 2,900 outputs where the newest 500 spam 200 matches each still reaches output #0 (depth 2,900!)
+		const deep = Array.from({ length: 2_900 }, (_, i) => ({
+			handle: `d${String(i).padStart(9, "0")}`,
+			tool: i === 0 ? "read" : "bash",
+			label: i === 0 ? "read ancient.ts" : `bash noisy-${i}`,
+			text: i === 0 ? "ANCIENT_TOKEN target found" : i >= 2_400 ? "target spam\n".repeat(30) : "quiet output",
+		}));
+		const sAll = searchOutputs(deep, "target");
+		expect(sAll.matched).toBe(501);
+		expect(sAll.text).toContain("[hit map: 501 matching output(s)");
+		expect(sAll.text).toContain("d000000000"); // ancient output at depth 2,900 is visible in the Hit Map!
+		expect(sAll.chars).toBeLessThanOrEqual(8_000);
+		// Optional tool filter narrows directly to "read"
+		const sRead = searchOutputs(deep, "target", { tool: "read" });
+		expect(sRead.matched).toBe(1);
+		expect(sRead.text).toContain("ANCIENT_TOKEN");
+	});
+	test("Gate G6 (M4): pure structural placeholder stays <= 1,280 chars, unwraps wrapped JSON, deduplicates spam, adds TOC, and resists tool/key renaming", () => {
+		// 1. Wrapped single-line JSON envelope (e.g. script runner banner + JSON payload)
+		const wrapped = `Script completed\nWarning: truncated output\nTotal output lines: 1\n` + JSON.stringify({
+			metaCfg: { a: 1, b: 2, c: 3, d: 4, e: "v1" },
+			helpTip: "Use this command to inspect the current workers when debugging stalls instead of polling.",
+			entries: Array.from({ length: 12 }, (_, i) => ({
+				id: `w-${i}`,
+				state: i === 11 ? "failed" : "done",
+				err: i === 11 ? "ENOSPC disk full" : null,
+				out: "verbose log ".repeat(25) + `FINAL_RESULT_${i}`,
+			})),
+		});
+		expect(unwrapEnvelope(wrapped)?.unwrapped).toBe(true);
+		const phOrig = makePlaceholder(wrapped, "codemode", "check", handleFor("g6a"), 8)!;
+		expect(phOrig.length).toBeLessThanOrEqual(PH_MAX_CHARS);
+		expect(phOrig).toContain("ENOSPC disk full");
+		expect(phOrig).toContain("failed");
+		expect(phOrig).not.toContain("Script completed");
+		expect(phOrig).not.toContain("helpTip");
+		// 2. Anti-overfit rename test: rename tool AND every JSON key to opaque tokens -> still captures error + state + newest tail!
+		const renamed = `Runner finished\nNotice: clipped\n` + JSON.stringify({
+			zz_cfg: { k1: 1, k2: 2, k3: 3, k4: 4, k5: "v1" },
+			zz_guide: "Run this helper with flags to check all jobs when inspecting issues instead of waiting.",
+			zz_arr: Array.from({ length: 12 }, (_, i) => ({
+				zz_id: `w-${i}`,
+				zz_st: i === 11 ? "failed" : "done",
+				zz_e: i === 11 ? "ENOSPC disk full" : null,
+				zz_v: "verbose log ".repeat(25) + `FINAL_RESULT_${i}`,
+			})),
+		});
+		const phRenamed = makePlaceholder(renamed, "my_sandbox_exec", "check", handleFor("g6b"), 8)!;
+		expect(phRenamed.length).toBeLessThanOrEqual(PH_MAX_CHARS);
+		expect(phRenamed).toContain("ENOSPC disk full");
+		expect(phRenamed).toContain("failed");
+		expect(phRenamed).not.toContain("zz_guide");
+		// 3. Repetitive template deduplication + TOC on long Markdown/code output
+		const spamMd = `# Section Alpha\n` + Array.from({ length: 80 }, (_, i) => `2026-12-06T00:00:${String(i % 60).padStart(2, "0")}Z WARN retry attempt ${i} id=${(i + 1000).toString(16)}a1b2c3d4`).join("\n") + `\n# Section Beta\nERROR fatal crash on /src/core.ts\nDone`;
+		const phSpam = makePlaceholder(spamMd, "bash", "run", handleFor("g6c"), 8, { isError: true })!;
+		expect(phSpam.length).toBeLessThanOrEqual(PH_MAX_CHARS);
+		expect(phSpam).toContain("×80 similar");
+		expect(phSpam).toContain("TOC: L1 Section Alpha | L82 Section Beta");
+		expect(phSpam).toContain("ERROR fatal crash");
+		expect(extractToc(spamMd)).toContain("L1 Section Alpha");
+		expect(dedupAndPickLines(spamMd, 8).some((l) => l.dup === 80)).toBe(true);
+		// 4. Universal outcomeHint works on non-bash tools without emitting spurious "exit 0"
+		expect(outcomeHint("Tests: 5 passed, 1 failed", "codemode", true)).toBe("error, 5 passed, 1 failed");
+		expect(outcomeHint("plain file contents", "read", false)).toBe("");
+		expect(jsonKeyFields(wrapped)?.some((l) => l.includes("ENOSPC"))).toBe(true);
 	});
 	test("zip_recall with grep alone goes through execute as a search; with neither handle nor grep it says what to pass", async () => {
 		const { registerRecallTool } = await import("../src/recall.ts");

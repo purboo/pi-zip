@@ -3,14 +3,24 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { handleFor, RECALL_TOOL, shortArgs } from "./placeholder.ts";
 import { commandRecallHandles, parseRecallPath } from "./recallfile.ts";
 import { measure, recallCallLine, recallResultLines, type RecallSectionInfo } from "./ui.ts";
-import { type Any, clamp, textOf } from "./util.ts";
+import { type Any, clamp, clip, textOf } from "./util.ts";
 
 const RECALL_PAGE_CHARS = 20_000; // default page
 const SEARCH_PAGE_CHARS = 8_000; // default page of grep without a handle: a broad pattern over every output stays small (search results are never folded)
 const RECALL_MAX_PAGE_CHARS = 50_000;
-const RECALL_MAX_HITS = 400;
+const RECALL_MAX_HITS = 400; // single-handle grep line cap (blind search scans the full pool with PER_OUTPUT_MAX_HITS instead)
 const GREP_MAX_PATTERN = 256;
-const GREP_BUDGET_MS = 2000;
+const GREP_BUDGET_MS = 1_800;
+
+// M3 search-channel windowing constants (never applied to Channel A exact playback without grep)
+export const LONG_LINE_CHARS = 400;
+const SNIPPET_RADIUS = 160;
+const MAX_WINDOWS_PER_LINE = 3;
+const SNIPPET_LINE_MAX = 420;
+export const PER_OUTPUT_MAX_HITS = 3;
+const HIT_MAP_MAX_CHARS = 1_200;
+const HIT_MAP_MAX_ROWS = 20;
+const FAIR_PER_OUTPUT_CHARS = 850;
 
 export function parseRange(spec: string): { from: number; to: number } | null {
 	const m = /^\s*(\d+)\s*(?:-\s*(\d+))?\s*$/.exec(spec ?? "");
@@ -35,6 +45,46 @@ export function grepMatcher(p: string): { re: RegExp; literal: boolean } {
 	}
 }
 
+/**
+ * Search-channel long-line window slicer: short lines (<= 400 chars) are returned verbatim. Long lines (e.g. 40 KB single-line JSON)
+ * emit up to 3 merged +-160 char match windows (capped <= 420 chars) with local \\n readability unescaping and exact playback coordinates.
+ */
+export function sliceMatchLine(line: string, lineNo: number, re: RegExp, handle?: string): string {
+	if (line.length <= LONG_LINE_CHARS) return `${lineNo}: ${line}`;
+	const flags = re.flags.includes("g") ? re.flags : re.flags + "g";
+	const gre = new RegExp(re.source, flags);
+	const wins: Array<[number, number]> = [];
+	let m: RegExpExecArray | null;
+	while ((m = gre.exec(line)) !== null) {
+		const len = Math.max(1, m[0].length);
+		const a = Math.max(0, m.index - SNIPPET_RADIUS);
+		const b = Math.min(line.length, m.index + len + SNIPPET_RADIUS);
+		if (wins.length && a <= wins[wins.length - 1][1]) {
+			wins[wins.length - 1][1] = Math.max(wins[wins.length - 1][1], b);
+		} else {
+			wins.push([a, b]);
+			if (wins.length >= MAX_WINDOWS_PER_LINE) break;
+		}
+		if (m[0].length === 0) gre.lastIndex++;
+	}
+	if (!wins.length) wins.push([0, Math.min(line.length, SNIPPET_RADIUS * 2)]);
+	const firstA = wins[0][0], lastB = wins[wins.length - 1][1];
+	const coord = handle
+		? ` [L${lineNo} chars ${firstA}-${lastB}/${line.length}; handle=${handle} offset=${firstA} for exact]`
+		: ` [L${lineNo} chars ${firstA}-${lastB}/${line.length}; offset=${firstA} for exact]`;
+	const prefix = `${lineNo}: `;
+	const avail = Math.max(40, SNIPPET_LINE_MAX - prefix.length - coord.length);
+	const perWin = Math.max(24, Math.floor((avail - (wins.length - 1) * 5) / wins.length));
+	const pieces = wins.map(([a, b]) => {
+		let seg = line.slice(a, b).replace(/\\n/g, " ↵ ").replace(/\\t/g, " ");
+		if (seg.length > perWin) seg = seg.slice(0, perWin - 1) + "…";
+		return `${a > 0 ? "…" : ""}${seg}${b < line.length ? "…" : ""}`;
+	});
+	let body = pieces.join(" … ");
+	if (body.length > avail) body = body.slice(0, avail - 1) + "…";
+	return `${prefix}${body}${coord}`;
+}
+
 export interface RecallSlice {
 	text: string; // what the model sees: header, the page, and a hint on how to get the rest
 	body: string; // the page itself, exactly as a slice of the selected original text
@@ -54,10 +104,11 @@ const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
 const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
 
 /**
- * Full text, a line range or grep matches of an original, then one page of it by CHARACTERS (offset, limit): a single
- * 45,000-character line is reachable too. Pages never split a surrogate pair, so concatenated pages are the selection byte for byte.
+ * Channel A (no grep): exact playback of full text or a line range, paged by CHARACTERS (offset, limit). Pages never split a
+ * surrogate pair, so concatenated pages are the selection byte for byte (I2).
+ * Channel B (with grep): matching lines (long lines >400 chars window-sliced around matches with exact offset coordinates).
  */
-export function sliceRecall(text: string, opts: { grep?: string; range?: string; offset?: unknown; limit?: unknown; pageChars?: number; narrow?: string }): RecallSlice {
+export function sliceRecall(text: string, opts: { grep?: string; range?: string; offset?: unknown; limit?: unknown; pageChars?: number; narrow?: string; handle?: string }): RecallSlice {
 	const lines = text.split("\n");
 	const totalLines = lines.length;
 	let sel: string;
@@ -70,7 +121,7 @@ export function sliceRecall(text: string, opts: { grep?: string; range?: string;
 		const t0 = Date.now();
 		let examined = 0;
 		for (; examined < lines.length && hits.length < RECALL_MAX_HITS; examined++) {
-			if (re.test(lines[examined])) hits.push(`${examined + 1}: ${lines[examined]}`);
+			if (re.test(lines[examined])) hits.push(sliceMatchLine(lines[examined], examined + 1, re, opts.handle));
 			if (Date.now() - t0 > GREP_BUDGET_MS) { examined++; break; }
 		}
 		matched = hits.length;
@@ -124,7 +175,7 @@ export function recallSections(items: RecallItem[], opts: { grep?: string; range
 			continue;
 		}
 		ok++;
-		const slice = sliceRecall(it.text, opts);
+		const slice = sliceRecall(it.text, { ...opts, handle: it.handle });
 		const grep = opts.grep !== undefined && String(opts.grep).trim() !== "", range = opts.range !== undefined && String(opts.range).trim() !== "";
 		const how = grep ? "grep" : range ? "range" : slice.clipped || slice.offset > 0 ? "page" : "all";
 		const shown = grep ? (slice.matched ?? 0) : slice.body ? slice.body.split("\n").length : 0;
@@ -166,51 +217,99 @@ export function resolveHandlesInBranch(branch: Any[], handles: string[]): { item
 	return { items, entryIds };
 }
 
+function buildHitMap(sections: RecallSectionInfo[], extraHits: number[]): string {
+	if (sections.length < 3) return "";
+	const n = sections.length;
+	const indices: number[] = [];
+	if (n <= HIT_MAP_MAX_ROWS) {
+		for (let i = 0; i < n; i++) indices.push(i);
+	} else {
+		// Stratified newest / middle / oldest sample so ancient matches (depth 2,849+) are immediately visible in the Hit Map
+		const headN = 10, midN = 5, tailN = 5;
+		for (let i = 0; i < headN; i++) indices.push(i);
+		const midStart = Math.max(headN, Math.floor((n - midN) / 2));
+		for (let i = 0; i < midN && midStart + i < n - tailN; i++) indices.push(midStart + i);
+		for (let i = Math.max(headN, n - tailN); i < n; i++) if (!indices.includes(i)) indices.push(i);
+	}
+	const rows = [`[hit map: ${n} matching output(s)${n > indices.length ? `, showing newest/mid/oldest ${indices.length}` : ""}]`];
+	let used = rows[0].length;
+	for (const i of indices) {
+		const s = sections[i];
+		const more = extraHits[i] ? "+" : "";
+		const row = `- ${s.handle} · ${clip(s.label ?? "tool", 55)}${s.turn ? ` · turn ${s.turn}` : ""} · ${s.shownLines}${more} hit(s)`;
+		if (used + row.length + 1 > HIT_MAP_MAX_CHARS) break;
+		rows.push(row);
+		used += row.length + 1;
+	}
+	return rows.join("\n");
+}
+
 /**
- * grep without a handle: every earlier tool output of the branch (zip_recall results excepted), newest output first, each match
- * under its output's handle and call, then one page by characters (default SEARCH_PAGE_CHARS). For outputs whose handle the model
- * cannot see any more (a long summary lists only the newest) and for questions that name the content rather than the output.
- * `upTo` pins the pool to its first n outputs (branch order, oldest first; new outputs only append): a later page of the same search
- * passes the pool size of its first page, so an output that arrived in between cannot shift the character offsets.
+ * Channel B blind search (grep without a handle): scans the full output pool (zip_recall results excepted; optional `tool` filter),
+ * newest output first, capping each output at PER_OUTPUT_MAX_HITS (3) so a single noisy output never starves deeper history.
+ * Long lines (>400 chars) are window-sliced (+-160 chars) with exact playback coordinates. Prepends a compact Hit Map when >=3 outputs
+ * match, then pages by characters (default SEARCH_PAGE_CHARS = 8,000) with fair per-output quotas.
  */
-export function searchOutputs(outputs: Array<RecallItem & { text: string }>, grep: string, opts: { offset?: unknown; limit?: unknown; upTo?: number } = {}): { text: string; matched: number; hits: number; chars: number; pool: number; sections: RecallSectionInfo[] } {
+export function searchOutputs(outputs: Array<RecallItem & { text: string }>, grep: string, opts: { offset?: unknown; limit?: unknown; upTo?: number; tool?: string } = {}): { text: string; matched: number; hits: number; chars: number; pool: number; sections: RecallSectionInfo[] } {
 	const { re, literal } = grepMatcher(grep);
-	const all = outputs.filter((o) => o.tool !== RECALL_TOOL);
+	const toolFilter = opts.tool?.trim() || "";
+	const all = outputs.filter((o) => o.tool !== RECALL_TOOL && (!toolFilter || o.tool === toolFilter));
 	const pool = opts.upTo !== undefined && opts.upTo >= 0 && opts.upTo < all.length ? all.slice(0, opts.upTo) : all;
 	const parts: string[] = [];
 	const sections: RecallSectionInfo[] = [];
+	const moreInOut: number[] = [];
 	let hits = 0;
 	let stopped = false;
 	const t0 = Date.now();
-	for (let k = pool.length - 1; k >= 0 && !stopped; k--) {
+	for (let k = pool.length - 1; k >= 0; k--) {
+		if (Date.now() - t0 > GREP_BUDGET_MS) {
+			stopped = true;
+			break;
+		}
 		const it = pool[k];
 		const lines = it.text.split("\n");
 		const got: string[] = [];
+		let truncatedOut = 0;
 		for (let i = 0; i < lines.length; i++) {
-			if (hits >= RECALL_MAX_HITS || Date.now() - t0 > GREP_BUDGET_MS) {
+			if (i % 256 === 255 && Date.now() - t0 > GREP_BUDGET_MS) {
 				stopped = true;
 				break;
 			}
 			if (re.test(lines[i])) {
-				got.push(`${i + 1}: ${lines[i]}`);
+				if (got.length >= PER_OUTPUT_MAX_HITS) {
+					truncatedOut = 1;
+					break;
+				}
+				got.push(sliceMatchLine(lines[i], i + 1, re, it.handle));
 				hits++;
 			}
 		}
 		if (!got.length) continue;
-		parts.push(`${sectionHead(it)}\n${got.join("\n")}`);
+		const headLine = sectionHead(it);
+		let block = `${headLine}\n${got.join("\n")}${truncatedOut ? `\n[… more hits in ${it.handle}: call ${RECALL_TOOL}({ handle: "${it.handle}", grep: ... })]` : ""}`;
+		// Fair per-output quota when multiple outputs match so the first output never monopolizes the 8,000-char page
+		if (pool.length > 1 && block.length > FAIR_PER_OUTPUT_CHARS) {
+			block = block.slice(0, FAIR_PER_OUTPUT_CHARS - 20) + `\n[… use handle="${it.handle}"]`;
+		}
+		parts.push(block);
+		moreInOut.push(truncatedOut);
 		sections.push({ handle: it.handle, label: it.label ?? it.tool ?? undefined, turn: it.turn, totalLines: lines.length, shownLines: got.length, how: "grep" });
 	}
-	const head = `[grep${literal ? " (searched as literal text: the pattern is not a safe regular expression)" : ""} over all ${pool.length} earlier tool outputs (no handle given): ${hits} matching line(s) in ${sections.length} output(s), newest output first${stopped ? "; stopped early (time or hit cap), narrow the pattern or pass a handle" : ""}]\n`;
+	const scope = toolFilter ? `${pool.length} earlier ${toolFilter} tool outputs` : `all ${pool.length} earlier tool outputs`;
+	const head = `[grep${literal ? " (searched as literal text: the pattern is not a safe regular expression)" : ""} over ${scope} (no handle given): ${hits} matching line(s) in ${sections.length} output(s), newest output first${stopped ? "; stopped early (time budget), narrow the pattern or pass a handle" : ""}]\n`;
 	if (!hits) return { text: head + "Nothing matched. Try a shorter or different pattern, or pass the handle shown in a folded block or a summary.", matched: 0, hits, chars: 0, pool: pool.length, sections };
-	const page = sliceRecall(parts.join("\n\n"), { offset: opts.offset, limit: opts.limit, pageChars: SEARCH_PAGE_CHARS, narrow: "narrow the pattern, or pass one of the handles above with grep" });
+	const hitMap = buildHitMap(sections, moreInOut);
+	const assembled = hitMap ? `${hitMap}\n\n${parts.join("\n\n")}` : parts.join("\n\n");
+	const page = sliceRecall(assembled, { offset: opts.offset, limit: opts.limit, pageChars: SEARCH_PAGE_CHARS, narrow: "narrow the pattern, or pass one of the handles above with grep" });
 	return { text: head + page.text, matched: sections.length, hits, chars: page.body.length, pool: pool.length, sections };
 }
 
-/** The pool size recorded by the newest earlier search with this same pattern (its first page), for a later page of it. */
-export function searchPoolOf(branch: Any[], grep: string): number | undefined {
+/** The pool size recorded by the newest earlier search with this same pattern (and optional tool filter), for a later page of it. */
+export function searchPoolOf(branch: Any[], grep: string, tool?: string): number | undefined {
+	const wantTool = tool?.trim() || "";
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const m = branch[i]?.type === "message" ? branch[i].message : null;
-		if (m?.role === "toolResult" && m.toolName === RECALL_TOOL && m.details?.search === grep && typeof m.details.pool === "number") return m.details.pool;
+		if (m?.role === "toolResult" && m.toolName === RECALL_TOOL && m.details?.search === grep && String(m.details?.tool ?? "") === wantTool && typeof m.details.pool === "number") return m.details.pool;
 	}
 	return undefined;
 }
@@ -252,8 +351,8 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			"listed with a handle in a pi-zip summary. Whenever you need what such an output said, recall it first: it is instant, free and has no side effects, " +
 			"while re-running a command or re-reading a file costs a step and may give a different result. Never guess the content of a folded output. " +
 			"Pass its handle (10 characters, from the block's marker line or the summary; handles stay valid after later summaries or compaction), or several with handles. " +
-			'For a part, add grep (case-insensitive regular expression; matching lines with line numbers) or range (e.g. "120-240"). ' +
-			"No handle at hand? grep alone searches every earlier tool output of the session and labels each match with its output's handle and command. " +
+			'For a part, add grep (case-insensitive regular expression; matching lines with line numbers; long lines are window-sliced with exact offsets) or range (e.g. "120-240"). ' +
+			"No handle at hand? grep alone searches every earlier tool output of the session (optionally filtered by tool) with a Hit Map and per-output quotas. " +
 			"Large results come in pages of characters: when a page says more is left, call again with offset.",
 		parameters: {
 			type: "object",
@@ -261,6 +360,7 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 				handle: { type: "string", description: "A handle from a folded block's marker line or a summary" },
 				handles: { type: "array", items: { type: "string" }, description: "Optional batch: several handles at once; each is returned as its own labelled section" },
 				grep: { type: "string", description: "Optional: only lines matching this case-insensitive regular expression, with line numbers (applied to every handle). Without any handle: searches every earlier tool output of the session" },
+				tool: { type: "string", description: 'Optional (search without handle): restrict search to outputs of one tool name, e.g. "bash" or "read"' },
 				range: { type: "string", description: 'Optional: only this line range, e.g. "120-240" (applied to every handle)' },
 				offset: { type: "number", description: "Optional: start this many characters into the (selected) text, for the next page of a large output or a very long single line (applied to every handle)" },
 				limit: { type: "number", description: `Optional: page size in characters (default ${RECALL_PAGE_CHARS}; ${SEARCH_PAGE_CHARS} for grep without a handle; at most ${RECALL_MAX_PAGE_CHARS})` },
@@ -277,6 +377,7 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 		},
 		async execute(_id: string, params: Any, _signal: Any, _onUpdate: Any, ctx: Any): Promise<Any> {
 			const grep = params?.grep !== undefined ? String(params.grep) : undefined;
+			const tool = typeof params?.tool === "string" && params.tool.trim() ? params.tool.trim() : undefined;
 			const range = params?.range !== undefined ? String(params.range) : undefined;
 			const offset = params?.offset;
 			const limit = params?.limit;
@@ -287,9 +388,9 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 				try {
 					const branch = ctx.sessionManager.getBranch() as Any[];
 					const later = (int(offset) ?? 0) > 0; // a later page: search the pool its first page saw
-					const out = searchOutputs(branchOutputs(branch), grep, { offset, limit, upTo: later ? searchPoolOf(branch, grep) : undefined });
+					const out = searchOutputs(branchOutputs(branch), grep, { offset, limit, tool, upTo: later ? searchPoolOf(branch, grep, tool) : undefined });
 					hooks.onRecall([], out.chars, []); // a search marks nothing as recalled: only what the model asks for by handle is kept unfolded
-					return { content: [{ type: "text", text: out.text }], details: { handles: [], search: grep, pool: out.pool, resolved: out.matched, missing: 0, sections: out.sections }, isError: false };
+					return { content: [{ type: "text", text: out.text }], details: { handles: [], search: grep, ...(tool ? { tool } : {}), pool: out.pool, resolved: out.matched, missing: 0, sections: out.sections }, isError: false };
 				} catch (err) {
 					return { content: [{ type: "text", text: `${RECALL_TOOL} failed: ${err instanceof Error ? err.message : String(err)}` }], details: {}, isError: true };
 				}
@@ -308,6 +409,6 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 }
 
 /** A minimal pi-tui Component: lines computed for the width at render time. */
-function lines(fn: (width: number) => string[]): Any {
-	return { render: (width: number) => fn(Math.max(1, width)), invalidate: () => {} };
+function lines(fn: (width: number) => string[]) {
+	return { render: fn, invalidate() {} };
 }
