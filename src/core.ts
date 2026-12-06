@@ -4,7 +4,7 @@
 import { detectCold, modelKey, resolveTtl, type ColdInfo } from "./cache.ts";
 import { validateEdits } from "./guard.ts";
 import { GAP_EDGES, lawPrices, pWarm, type Entry } from "./learn.ts";
-import { buildBlocks, calibrate, compactionRoom, G0, plan, planViewKey, preparePlanView, pricePrepared, selectPlan, sizeOf, untouchedEst, UNIT, type Block, type Cut, type FoldTarget, type Law, type PlanOpts, type PlanResult, type PreparedPlanView, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
+import { buildBlocks, calibrate, compactionRoom, G0, plan, planViewKey, preparePlanView, pricePrepared, selectPlan, sizeOf, staleReadIndices, toolCallIndex, untouchedEst, UNIT, type Block, type Cut, type FoldTarget, type Law, type PlanOpts, type PlanResult, type PreparedPlanView, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
 import type { FileRecall } from "./recallfile.ts";
 import { clamp, PRODUCT, type Any } from "./util.ts";
 
@@ -65,13 +65,14 @@ export function scaleOf(entries: Any[], branch: Any[], sys: SysInfo, key?: strin
 	}
 }
 
-/** The guard's view of a candidate edit set; folds whose entry left the projection are ignored. */
-export function checkEdits(blocks: Block[], userTurns: number, folds: FoldTarget[], cut: Cut | null): string | null {
+/** The guard's view of a candidate edit set; folds whose entry left the projection are ignored. Re-verifies M6 stale reads independently (Landmine 1). */
+export function checkEdits(blocks: Block[], userTurns: number, folds: FoldTarget[], cut: Cut | null, cwd = "."): string | null {
 	const byId = new Map(blocks.map((b) => [b.entryId, b]));
 	const live = folds.filter((t) => byId.has(t.entryId));
 	const cutBlock = cut ? byId.get(cut.firstKeptEntryId) : undefined;
 	if (cut && !cutBlock) return `cut target ${cut.firstKeptEntryId} is not in the projection`;
-	return validateEdits(blocks, { folds: new Map(live.map((t) => [byId.get(t.entryId)!.idx, t.ph])), recover: new Map(live.map((t) => [byId.get(t.entryId)!.idx, t.recover])), cut: cutBlock ? cutBlock.idx : null }, userTurns);
+	const stale = staleReadIndices(blocks, toolCallIndex(blocks), cwd);
+	return validateEdits(blocks, { folds: new Map(live.map((t) => [byId.get(t.entryId)!.idx, t.ph])), recover: new Map(live.map((t) => [byId.get(t.entryId)!.idx, t.recover])), stale, cut: cutBlock ? cutBlock.idx : null }, userTurns);
 }
 
 // ---- clock --------------------------------------------------------------------------------------------------------------------

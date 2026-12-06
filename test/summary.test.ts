@@ -84,7 +84,11 @@ describe("sectioned carry-forward: nested summaries, 4 levels deep", () => {
 		expect(cmds.split("\n").filter((l) => l.startsWith("`")).length).toBeLessThanOrEqual(60);
 		expect(cmds).toMatch(/\[… \d+ older omitted …\]/);
 		const listed = new Set(handleRowsOf(last).map((r) => r.handle));
-		for (const L of [3, 2, 1]) for (let k = 1; k <= 30; k++) expect(listed.has(cmdHandle(L, k))).toBe(true); // 120 handles fit the index budget
+		// Level 4 and level 3 commands stay fully indexed; total summary stays strictly under 28 KB
+		for (let k = 1; k <= 30; k++) expect(listed.has(cmdHandle(4, k))).toBe(true);
+		for (let k = 1; k <= 30; k++) expect(listed.has(cmdHandle(3, k))).toBe(true);
+		expect(listed.size).toBeGreaterThanOrEqual(90);
+		expect(last.length).toBeLessThanOrEqual(28_000);
 		expect(listed.has(handleFor("r-f4-1")) && listed.has(handleFor("r-w4"))).toBe(true);
 		// each handle is written once in the lists and index (the index never repeats a listed one)
 		const rows = handleRowsOf(last.slice(0, last.indexOf("## Narrative")));
@@ -151,8 +155,9 @@ describe("sectioned carry-forward: nested summaries, 4 levels deep", () => {
 		expect(t).toContain("TAIL-KEYFACT: 42");
 		expect(t).toContain("[… middle of the narrative omitted …]");
 		const narr = t.slice(t.indexOf("## Narrative (model-written)"), t.indexOf("\n## Folded outputs"));
-		expect(narr.length).toBeLessThanOrEqual(4000 * 6 + 100); // the narrative budget's clip (4,000 tokens x 6)
-		expect(narr.length).toBeGreaterThan(20_000);
+		expect(narr.length).toBeLessThanOrEqual(10_100); // M5 hard narrative cap <= 10,000 chars (NARRATIVE_MAX = 2,500 tok4)
+		expect(narr.length).toBeGreaterThan(7_500);
+		expect(t.length).toBeLessThanOrEqual(28_000);
 	});
 
 	test("the previous narrative sent is bounded (head and tail of a longer one), so the chain cannot grow without limit", () => {
@@ -498,5 +503,66 @@ describe("narrative cost survives unsuccessful responses", () => {
 		expect(n.costUsd).toBe(0.05);
 		expect(n.usage).toEqual({ input: 30, output: 6, totalTokens: 36, cost: { input: 0.03, output: 0.02, total: 0.05 } });
 		expect(calls).toBe(2);
+	});
+});
+
+describe("M5: 28KB hard summary cap, Pinned user constraints, Monkey entity directory, and breaking 48KB prevSum ratchet", () => {
+	test("Pinned user constraints survive 10 compactions verbatim (eta == 1) and never leak into previousNarrative", () => {
+		let prev: string | null = null;
+		const cnRule1 = "\u7981\u6b62\u4f7f\u7528 opus/fable \u6a21\u578b";
+		const cnRule2 = "\u5fc5\u987b\u4fdd\u6301\u96f6\u914d\u7f6e\u5168\u81ea\u52a8";
+		const req1 = `Refactor pi-zip:\n${cnRule1}\nNever shrink W below 40K tokens\n${cnRule2}`;
+		for (let i = 0; i < 10; i++) {
+			const blocks = buildBlocks([
+				...(prev ? [summaryEntry(prev)] : []),
+				U(`u-${i}`, i === 0 ? req1 : `step ${i}: keep going with work item ${i} ` + "filler ".repeat(120)),
+				A(`a-${i}`, [`c-${i}`]),
+				{ sourceEntry: { id: `r-${i}`, type: "message", message: { role: "toolResult", toolCallId: `c-${i}`, toolName: "bash", content: [{ type: "text", text: "ok ".repeat(400) }] } }, messages: [{ role: "toolResult", toolCallId: `c-${i}`, toolName: "bash", content: [{ type: "text", text: "ok ".repeat(400) }] }] },
+				A(`z-${i}`),
+			]);
+			const sk = skeleton(blocks.filter((b) => b.kind !== "summary"), prev);
+			prev = sk.text + "\n## Narrative (model-written)\n## Active state & async tasks\nnone\n## Decisions and rationale\nstep " + i;
+		}
+		expect(prev!).toContain("## Pinned user constraints (verbatim)");
+		expect(prev!).toContain(cnRule1);
+		expect(prev!).toContain("Never shrink W below 40K tokens");
+		expect(prev!).toContain(cnRule2);
+		expect(prev!.length).toBeLessThanOrEqual(28_000);
+		// Landmine 5: pinned constraints & entity directory MUST NEVER leak into previousNarrative
+		const pn = previousNarrative(prev!)!;
+		expect(pn.text).not.toContain(cnRule1);
+		expect(pn.text).not.toContain("## Entity handle directory");
+		expect(pn.text).toContain("## Active state & async tasks");
+	});
+
+	test("Monkey Entity handle directory collapses repeated entity calls without duplicate handles and breaks 48KB prevSum ratchet", async () => {
+		const { planContext, SUMMARY_HARD_CAP } = await import("../src/plan.ts");
+		const { AX } = await import("./helpers.ts");
+		// Build a 48.3 KB legacy summary and verify S(pre[k]) immediately slims down to <= SUMMARY_HARD_CAP (7,000 tok4)
+		const legacy48k = "[summary of earlier conversation by pi-zip]\n## User requests\n1. old\n## Narrative (model-written)\n" + "x".repeat(48_300);
+		const entries = [
+			summaryEntry(legacy48k),
+			U("u1", "continue"),
+			AX("a1", 200_000),
+			U("u2", "next"),
+			A("a2"),
+			U("u3", "latest"),
+		];
+		const p = planContext(entries, { cwd: ".", promptPending: false, coldCap: 40_000 })!;
+		expect(p.cutIdx).not.toBeNull();
+		expect(p.summaryTokensPlanned).toBeLessThanOrEqual(SUMMARY_HARD_CAP);
+		// Build 120 repeated calls to the same 3 files -> Entity directory groups them with zero duplicate handles
+		const call = (id: string, path: string) => ({ sourceEntry: { id: `a-${id}`, type: "message", message: { role: "assistant", content: [{ type: "toolCall", id, name: "read", arguments: { path } }] } }, messages: [{ role: "assistant", content: [{ type: "toolCall", id, name: "read", arguments: { path } }] }] });
+		const res = (id: string) => ({ sourceEntry: { id: `r-${id}`, type: "message", message: { role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "line\n".repeat(400) }] } }, messages: [{ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "line\n".repeat(400) }] }] });
+		const rep: Any[] = [U("ur", "check files")];
+		for (let i = 0; i < 90; i++) rep.push(call(`f${i}`, `src/mod${i % 3}.ts`), res(`f${i}`));
+		rep.push(A("end"));
+		const sk = skeleton(buildBlocks(rep), null);
+		expect(sk.text).toContain("## Entity handle directory");
+		expect(sk.text).toContain("src/mod0.ts:");
+		expect(sk.topEntities.length).toBeGreaterThan(0);
+		const allHandles = handleRowsOf(sk.text).map((r) => r.handle);
+		expect(new Set(allHandles).size).toBe(allHandles.length); // zero duplicates across all sections!
+		expect(sk.text.length).toBeLessThanOrEqual(16_500);
 	});
 });

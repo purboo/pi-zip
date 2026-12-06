@@ -6,13 +6,13 @@ import { lawPrices } from "../src/learn.ts";
 import { A, AX, U, type Any } from "./helpers.ts";
 
 const ANTH = lawPrices("explicit", false);
-const SUM = "S".repeat(40_000); // the previous summary, carried forward by the next one (~10K tokens)
+const SUM = "S".repeat(24_000); // the previous summary, carried forward by the next one (~6K tokens, inside SUMMARY_HARD_CAP)
 const comp = { sourceEntry: { id: "cmp", type: "compaction", summary: SUM, firstKeptEntryId: "k1" }, messages: [{ role: "compactionSummary", summary: SUM, content: SUM }] };
 const law = (pWarm: number, g = 2_400) => ({ pr: ANTH, g, pWarm });
 const base: PlanOpts = { cwd: ".", promptPending: false, model: { contextWindow: 1_000_000 } };
 
 // the live 13:44 shape: a summarisable older turn, the protected window small
-const older = [comp, U("k1", "one"), AX("x1", 40_000), AX("x2", 40_000), A("a1"), U("u2", "two"), A("a2"), U("u3", "three")];
+const older = [comp, U("k1", "one"), AX("x1", 32_000), AX("x2", 32_000), A("a1"), U("u2", "two"), A("a2"), U("u3", "three")];
 
 describe("a warm summary passes the summary gate too", () => {
 	test("a summary the gate refuses is not written warm either", () => {
@@ -43,7 +43,7 @@ describe("the summary call is priced as the narrative call it is", () => {
 		// two previous summaries of the same size: one mostly lists, one mostly narrative. Same prefix, same carried size, so the
 		// summary step's call differs only by the narrative the call reads (chars/4 tokens, at the input price)
 		const mk = (narr: number) => {
-			const s = "[summary of earlier conversation by pi-zip]\n## User requests (verbatim, oldest first, continuation lines indented)\n1. x\n## Commands run (with exit status)\n" + "`ls` -> exit 0 (turn 1)\n".repeat((40_000 - narr) / 24) + "## Narrative (model-written)\n" + "n".repeat(narr);
+			const s = "[summary of earlier conversation by pi-zip]\n## User requests (verbatim, oldest first, continuation lines indented)\n1. x\n## Commands run (with exit status)\n" + "`ls` -> exit 0 (turn 1)\n".repeat((24_000 - narr) / 24) + "## Narrative (model-written)\n" + "n".repeat(narr);
 			return { sourceEntry: { id: "cmp", type: "compaction", summary: s, firstKeptEntryId: "k1" }, messages: [{ role: "compactionSummary", summary: s, content: s }] };
 		};
 		const step = (narr: number) => {
@@ -51,7 +51,7 @@ describe("the summary call is priced as the narrative call it is", () => {
 			planContext([mk(narr), ...older.slice(1)], o);
 			return o.trace.find((t: Any) => t.where === "summary")!;
 		};
-		const small = step(240), big = step(10_040);
+		const small = step(240), big = step(9_840);
 		expect(big.K - small.K).toBe(0);
 	});
 });

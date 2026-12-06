@@ -193,7 +193,7 @@ describe("one producer prepares the return with one timer", () => {
 	};
 	beforeEach(() => { process.env.PI_ZIP_COLD_CAP = "6000"; process.env.PI_ZIP_TTL_SECS = "0.1"; });
 	// A short prose prefix pays at a cold pause, but not for a warm return: no immediate rule-A production.
-	const pauseOnly = [U("u1", "one"), AX("a1", 240_000), U("u2", "two"), A("a2"), U("u3", "three"), A("a3")];
+	const pauseOnly = [U("u1", "one"), AX("a1", 180_000), U("u2", "two"), A("a2"), U("u3", "three"), A("a3")];
 	// the summary loads Pi's serializer lazily; cold, that import alone outlasts the 120 ms these tests leave the away timer
 	beforeAll(async () => { await import("@earendil-works/pi-coding-agent"); });
 

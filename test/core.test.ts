@@ -266,15 +266,16 @@ describe("core: decide", () => {
 		const p = planContext(entries, opts().o)!;
 		const cut = await buildCut(p, { cwd: ".", model, modelRegistry: { complete: async () => ({ stopReason: "stop", content: [{ type: "text", text: "## Decisions\n" + "detail ".repeat(4000) }] }) } });
 		expect(cut.llmOk).toBe(true);
-		expect(cut.summaryTokens).toBeGreaterThan(p.summaryTokensPlanned);
+		// M5 enforces <= 28,000 chars (<= 7,000 tok4) hard summary cap even when narrative overshoots
+		expect(cut.summaryTokens).toBeLessThanOrEqual(7_000);
 		const estimatedAfter = p.ctxAfterFolds - p.prefixTokens + p.summaryTokensPlanned;
 		expect(estimatedAfter).toBeLessThan(model.contextWindow - e.reserve);
-		const after = p.ctxAfterFolds - p.prefixTokens + cut.summaryTokens;
-		expect(after).toBeGreaterThan(model.contextWindow - e.reserve);
-		const d = decideTurnEnd({ failed: false, justEdited: false, pWarm: 0, ready: [{ key: cut.firstKeptEntryId, running: false, summaryTokens: cut.summaryTokens }], entries, opts });
+		// Simulate a legacy/oversized ready summary exceeding planned size and pushing past compaction room
+		const oversized = Math.max(p.summaryTokensPlanned + 1_500, model.contextWindow - e.reserve - (p.ctxAfterFolds - p.prefixTokens) + 500);
+		const d = decideTurnEnd({ failed: false, justEdited: false, pWarm: 0, ready: [{ key: cut.firstKeptEntryId, running: false, summaryTokens: oversized }], entries, opts });
 		if (d.kind !== "plan") throw new Error("expected plan");
 		expect(d.p?.firstKeptEntryId).toBe(cut.firstKeptEntryId);
-		expect(d.p?.summaryTokensPlanned).toBe(cut.summaryTokens);
+		expect(d.p?.summaryTokensPlanned).toBe(oversized);
 		expect(d.room?.firstKeptEntryId).toBe(cut.firstKeptEntryId);
 		expect(d.room?.summaryTokensPlanned).toBe(p.summaryTokensPlanned);
 		expect(d.produce).toBeNull();

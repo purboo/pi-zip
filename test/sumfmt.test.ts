@@ -201,8 +201,10 @@ describe("smaller mechanical lists (2026-10-11 item 2, 2026-10-10 item 3)", () =
 		expect(BUDGET.cmds).toBeLessThanOrEqual(5000); // was 10,000
 		expect(BUDGET.others).toBeLessThanOrEqual(3000); // was 5,000
 		expect(BUDGET.errors).toBeLessThanOrEqual(2000); // was 4,000
-		expect(TABLE_ROWS).toBeLessThanOrEqual(30); // was 40
-		expect(INDEX_TOKENS).toBeGreaterThanOrEqual(2500); // was 1,500: handles moved from the lists to the index, one short row each
+		expect(TABLE_ROWS).toBeLessThanOrEqual(30); // M5: 18 hot rows + Monkey entity directory
+		expect(INDEX_TOKENS).toBeLessThanOrEqual(600); // M5: slimmed from 2,500 -> 550 (repeated handles move to Entity handle directory)
+		expect(BUDGET.pinned).toBeLessThanOrEqual(2000);
+		expect(BUDGET.entities).toBeLessThanOrEqual(2200);
 	});
 
 	test("a long session: 200 requests and 600 commands give a summary of about 22K chars (v0.3.0: 31K), the first request and the newest verbatim, every handle accounted for", async () => {

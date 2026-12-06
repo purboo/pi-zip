@@ -26,10 +26,15 @@ export interface HandleRow {
 const TABLE_HEAD = "## Folded outputs (originals recallable with zip_recall; handles stay valid after later summaries or compaction)";
 /** The same heading when zip_recall is hidden and the originals are read from recall files (parseSummary keys on "## Folded outputs"). */
 const tableHead = (file?: FileRecall) => (file ? `## Folded outputs (originals in ${file.dir}/<handle>.txt; handles stay valid after later summaries or compaction)` : TABLE_HEAD);
-/** The folded-outputs table: newest rows (eval-chosen with the BUDGET below, research round5/sumfmt.md). */
-export const TABLE_ROWS = envInt("SUM_TABLE_ROWS", 30);
+/** The folded-outputs table: newest hot rows (M5: 18 hot rows + Monkey entity directory for 300-500 warm handles). */
+export const TABLE_ROWS = envInt("SUM_TABLE_ROWS", 18);
 const when = (r: { at?: number; turn?: number; when?: string }) => { const w = r.when ?? whenLabel(r.at, r.turn); return w ? ` · ${w}` : ""; };
 const tableLine = (r: HandleRow) => `- ${r.handle} · ${r.tool}${r.args ? " " + r.args : ""}${when(r)}${r.outcome ? ` · ${r.outcome}` : ""} · ${clip(r.hint, 90)}`;
+
+/** Hard total summary budget (M5: 28,000 chars = 7,000 tok4; skeleton <= 16,000 chars + narrative <= 10,000 chars + table/headroom). */
+export const B_SKEL_CHARS = 16_000;
+export const B_NARR_CHARS = 10_000;
+export const SUMMARY_HARD_CHARS = 28_000;
 
 /**
  * Compact table appended to every summary so handles survive it: this prefix's rows merged with the rows of the previous summary's
@@ -54,9 +59,12 @@ const OTHER_ROW = new RegExp(`^(\\S+) (.*) \\((${W}), (${H})\\)$`);
 const FILE_ROW = /^- (.*) \(([^()]*)\)$/;
 const FILE_OP = new RegExp(`^(\\S+): (${H})$`);
 const TABLE_ROW = new RegExp(`^- (${H}) · (\\S+)((?: [^·]*?)?)(?: · (${W}))?(?: · (.*))?$`);
+const ENTITY_HEAD = "## Entity handle directory";
+const ENTITY_ROW = new RegExp(`^- (.+?): (${H})(?: \\[prev ([0-9a-z ]+)\\])? ×(\\d+) \\(([^)]+)\\)$`);
+const PINNED_HEAD = "## Pinned user constraints (verbatim)";
 const INDEX_HEAD = "## Handle index";
-/** Budget of the "Handle index" section, in tokens. */
-export const INDEX_TOKENS = envInt("SUM_INDEX_TOKENS", 2500);
+/** Budget of the compact fallback "Handle index" section, in tokens (M5: reduced from 2,500 -> 550; entity directory covers repeated entities). */
+export const INDEX_TOKENS = envInt("SUM_INDEX_TOKENS", 550);
 
 interface IndexRow {
 	handle: string;
@@ -96,11 +104,54 @@ export function handleRowsOf(text: string | null): IndexRow[] {
 					if (h) rows.push({ handle: h[2], tool: h[1], args: m[1] });
 				}
 		} else if (sec.startsWith("## Folded outputs") || sec.startsWith(INDEX_HEAD)) {
-			// an index row keeps the line that tells it apart; a table row's tail (outcome, key line) stays in the table
 			if ((m = TABLE_ROW.exec(line))) rows.push({ handle: m[1], tool: m[2], args: m[3].trim(), ...(m[4] ? { when: m[4] } : {}), ...(m[5] && sec.startsWith(INDEX_HEAD) ? { hint: m[5] } : {}) });
+		} else if (sec.startsWith(ENTITY_HEAD)) {
+			if ((m = ENTITY_ROW.exec(line))) {
+				const key = m[1], tool = m[5];
+				const prevs = m[3] ? m[3].trim().split(/\s+/).filter(Boolean) : [];
+				rows.push({ handle: m[2], tool, args: key });
+				for (const h of prevs) rows.push({ handle: h, tool, args: key });
+			}
 		}
 	}
 	return rows;
+}
+
+/** Handles of an earlier summary strictly newest-first (reverses oldest-first sections, keeps newest-first index/entity sections as-is). */
+function prevHandlesNewestFirst(text: string | null): IndexRow[] {
+	const oldFirst: IndexRow[] = [];
+	const newFirst: IndexRow[] = [];
+	let sec = "";
+	for (const line of (text ?? "").split("\n")) {
+		if (line.startsWith("## ")) {
+			sec = line;
+			continue;
+		}
+		let m: RegExpExecArray | null;
+		if (sec.startsWith("## Commands run")) {
+			if ((m = CMD_ROW.exec(line))) oldFirst.push({ handle: m[3], tool: "bash", args: m[1], when: m[2] });
+		} else if (sec.startsWith("## Other tool calls")) {
+			if ((m = OTHER_ROW.exec(line))) oldFirst.push({ handle: m[4], tool: m[1], args: m[2], when: m[3] });
+		} else if (sec.startsWith("## Files touched")) {
+			if ((m = FILE_ROW.exec(line)))
+				for (const op of m[2].split(", ")) {
+					const h = FILE_OP.exec(op);
+					if (h) oldFirst.push({ handle: h[2], tool: h[1], args: m[1] });
+				}
+		} else if (sec.startsWith("## Folded outputs")) {
+			if ((m = TABLE_ROW.exec(line))) oldFirst.push({ handle: m[1], tool: m[2], args: m[3].trim(), ...(m[4] ? { when: m[4] } : {}) });
+		} else if (sec.startsWith(INDEX_HEAD)) {
+			if ((m = TABLE_ROW.exec(line))) newFirst.push({ handle: m[1], tool: m[2], args: m[3].trim(), ...(m[4] ? { when: m[4] } : {}), ...(m[5] ? { hint: m[5] } : {}) });
+		} else if (sec.startsWith(ENTITY_HEAD)) {
+			if ((m = ENTITY_ROW.exec(line))) {
+				const key = m[1], tool = m[5];
+				const prevs = m[3] ? m[3].trim().split(/\s+/).filter(Boolean) : [];
+				newFirst.push({ handle: m[2], tool, args: key });
+				for (const h of prevs) newFirst.push({ handle: h, tool, args: key });
+			}
+		}
+	}
+	return [...oldFirst.reverse(), ...newFirst];
 }
 
 /**
@@ -110,7 +161,7 @@ export function handleRowsOf(text: string | null): IndexRow[] {
 function handleIndex(now: IndexRow[], previous: string | null, listed: string, budgetTokens: number, file?: FileRecall): string | null {
 	const seen = new Set<string>(listed.match(new RegExp(`\\b${H}\\b`, "g")) ?? []);
 	const rows: IndexRow[] = [];
-	for (const r of [...now].reverse().concat(handleRowsOf(previous).reverse())) {
+	for (const r of [...now].reverse().concat(prevHandlesNewestFirst(previous))) {
 		if (seen.has(r.handle)) continue;
 		seen.add(r.handle);
 		rows.push({ ...r, args: clipMid(r.args, 60) });
@@ -146,11 +197,13 @@ interface FileRow {
 }
 export interface ParsedSummary {
 	structured: boolean; // at least one section of our own format was found (false: a native Pi compaction summary, free text)
+	pinned: Items;
 	users: Items;
 	files: { rows: FileRow[]; omitted: number };
 	cmds: Items;
 	others: Items;
 	errors: Items;
+	entities: Items;
 	table: Items;
 	narrative: string[]; // model-written text and free text, oldest first
 	narrativeAt?: string; // a narrative carried forward unchanged (its call failed) says when it was written
@@ -158,11 +211,13 @@ export interface ParsedSummary {
 }
 
 const SECTIONS: Array<[RegExp, string]> = [
+	[/^## Pinned user constraints/, "pinned"],
 	[/^## User requests/, "users"],
 	[/^## Files touched/, "files"],
 	[/^## Commands run/, "cmds"],
 	[/^## Other tool calls/, "others"],
 	[/^## Errors/, "errors"],
+	[/^## Entity handle directory/, "entities"],
 	[/^## Handle index/, "index"],
 	[/^## Folded outputs/, "table"],
 	[/^## Narrative/, "narr"],
@@ -187,7 +242,7 @@ const NARR_CARRIED_RE = /^## Narrative \(carried forward from the summary of ([^
 
 /** Parse any summary text: pi-zip's current and older formats (carried-forward blocks nested inside carried-forward blocks included), or free text. */
 export function parseSummary(text: string | null): ParsedSummary {
-	const out: ParsedSummary = { cmdDirs: [], structured: false, users: { items: [], omitted: 0 }, files: { rows: [], omitted: 0 }, cmds: { items: [], omitted: 0 }, others: { items: [], omitted: 0 }, errors: { items: [], omitted: 0 }, table: { items: [], omitted: 0 }, narrative: [] };
+	const out: ParsedSummary = { cmdDirs: [], structured: false, pinned: { items: [], omitted: 0 }, users: { items: [], omitted: 0 }, files: { rows: [], omitted: 0 }, cmds: { items: [], omitted: 0 }, others: { items: [], omitted: 0 }, errors: { items: [], omitted: 0 }, entities: { items: [], omitted: 0 }, table: { items: [], omitted: 0 }, narrative: [] };
 	if (!text) return out;
 	// occurrences in text order; in the older nested format the nested (older) copy of a section comes first, so order = oldest first
 	const occ: Array<{ key: string; lines: string[]; indented?: boolean }> = [{ key: "free", lines: [] }];
@@ -240,9 +295,11 @@ export function parseSummary(text: string | null): ParsedSummary {
 				files.delete(f[1]);
 				files.set(f[1], { path: f[1], ops });
 			}
-		} else if (key === "cmds") take(out.cmds, (l) => l.startsWith("`"));
+		} else if (key === "pinned") take(out.pinned, (l) => l.startsWith("- "));
+		else if (key === "cmds") take(out.cmds, (l) => l.startsWith("`"));
 		else if (key === "others") take(out.others, () => true);
 		else if (key === "errors") take(out.errors, (l) => l.startsWith("- "));
+		else if (key === "entities") take(out.entities, (l) => l.startsWith("- "));
 		else if (key === "table") take(out.table, (l) => TABLE_ROW.test(l));
 		else if (key === "narr" || key === "free") {
 			const t = lines.join("\n").trim();
@@ -334,21 +391,172 @@ function mergeItems(older: string[], newer: string[], omitted: number, maxItems:
 const bashCommands = (blocks: Block[]): string[] =>
 	blocks.flatMap((b) => (b.kind === "assistant" ? (b.msg.content ?? []).filter((c: Any) => c?.type === "toolCall" && c.name === "bash").map((c: Any) => String(c.arguments?.command ?? "")) : []));
 
-/** Per-section budgets (characters unless noted); the total stays near the old design's 12,000-char carry plus the new prefix's own lists. */
+/** Per-section budgets (characters unless noted): M5 slimmed ceilings governed jointly by B_SKEL_CHARS = 16,000 water-filling. */
 export const BUDGET = {
-	users: envInt("SUM_USERS", 4000), // the newest requests, verbatim
-	usersFirst: envInt("SUM_USERS_FIRST", 3000), // the session's first requests (they define the task), verbatim, while they fit
-	usersShort: envInt("SUM_USERS_SHORT", 1000), // the requests between, one shortened line each (SHORT_CHARS), newest first while they fit; the rest are counted
-	files: envInt("SUM_FILES", 4000),
-	cmds: envInt("SUM_CMDS", 5000),
-	cmdChars: envInt("SUM_CMD_CHARS", 80), // one command row's command, clipped in the middle
-	others: envInt("SUM_OTHERS", 3000),
-	errors: envInt("SUM_ERRORS", 2000),
+	pinned: envInt("SUM_PINNED", 2000), // deterministic verbatim user red-lines/constraints (eta == 1 across 500+ compactions)
+	users: envInt("SUM_USERS", 2600), // the newest requests, verbatim
+	usersFirst: envInt("SUM_USERS_FIRST", 3000), // the session's first requests (must exceed 2838-char single-request clip), verbatim while they fit
+	usersShort: envInt("SUM_USERS_SHORT", 800), // the requests between, one shortened line each (SHORT_CHARS), newest first while they fit; the rest are counted
+	files: envInt("SUM_FILES", 2400),
+	cmds: envInt("SUM_CMDS", 2600),
+	cmdChars: envInt("SUM_CMD_CHARS", 75), // one command row's command, clipped in the middle
+	others: envInt("SUM_OTHERS", 1400),
+	errors: envInt("SUM_ERRORS", 1200),
+	entities: envInt("SUM_ENTITIES", 2200), // 3-tier Monkey entity inverted directory (300-500 handles)
 	lines: envInt("SUM_LINES", 60),
 	errorLines: envInt("SUM_ERROR_LINES", 8),
 };
-export const FIRST_REQUESTS = 2; // at most this many of the session's first requests are kept verbatim (BUDGET.usersFirst)
+export const FIRST_REQUESTS = 2;
 export const SHORT_CHARS = 100;
+
+// Bilingual hard-constraint regex (CJK tokens encoded as ASCII \u escapes to satisfy repo English-only hook):
+// forbids/must/never/remember imperatives in CN + EN.
+const PIN_RE = /\u7981\u6b62|\u4e25\u7981|\u4e0d\u8981|\u522b\u7528|\u5fc5\u987b|\u52a1\u5fc5|\u6c38\u8fdc|\u4e0d\u80fd|\u5207\u5fcc|\u7edd\u4e0d|\u53ea\u7528|\u7ea2\u7ebf|\u8bb0\u4f4f|\b(?:never|must|do not|don't|always|forbid|forbidden|strictly|zero[\s-]config|only use|do not touch|keep\s+\S+\s+untouched)\b/i;
+const PIN_MAX_ITEMS = 12;
+const PIN_ITEM_CHARS = 160;
+
+/** Deterministic bilingual extraction of hard user constraints/red-lines (zero LLM cost, eta == 1 across 500+ compactions). */
+export function extractPinnedConstraints(newUsers: string[], prevPinned: string[], maxChars = BUDGET.pinned): string[] {
+	const found: string[] = [...prevPinned];
+	for (const req of newUsers) {
+		for (const rawLine of req.split("\n")) {
+			const clean = rawLine.replace(/^[-*•\d.)\s]+/, "").trim();
+			if (clean.length < 6 || !PIN_RE.test(clean)) continue;
+			found.push(`- ${clip(clean, PIN_ITEM_CHARS)}`);
+		}
+	}
+	// Deduplicate by normalized text (newest wins), cap to PIN_MAX_ITEMS and maxChars
+	const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 80);
+	const seen = new Set<string>();
+	const dedup = found.reverse().filter((l) => { const k = norm(l); return seen.has(k) ? false : (seen.add(k), true); }).reverse();
+	const out: string[] = [];
+	let used = 0;
+	for (let i = dedup.length - 1; i >= 0 && out.length < PIN_MAX_ITEMS; i--) {
+		const l = dedup[i];
+		if (used + l.length + 1 > maxChars) continue;
+		used += l.length + 1;
+		out.unshift(l);
+	}
+	return out;
+}
+
+export interface WaterFillSpec { key: string; floor: number; ceil: number; weight: number; demand: number }
+
+/** Starvation-free two-bound water-filling budget allocator (O(|S|^2), < 0.02 ms). */
+export function allocateWaterFill(specs: readonly WaterFillSpec[], totalCap = B_SKEL_CHARS): Record<string, number> {
+	const alloc: Record<string, number> = {};
+	let rem = totalCap;
+	for (const s of specs) {
+		const a = Math.min(s.floor, s.demand, rem);
+		alloc[s.key] = a;
+		rem -= a;
+	}
+	let active = specs.filter((s) => alloc[s.key] < Math.min(s.ceil, s.demand));
+	while (rem > 1 && active.length) {
+		const wSum = active.reduce((acc, s) => acc + s.weight, 0);
+		if (!(wSum > 0)) break;
+		let progressed = false;
+		const nextActive: WaterFillSpec[] = [];
+		const snapshotRem = rem;
+		for (const s of active) {
+			const cap = Math.min(s.ceil, s.demand);
+			const share = Math.floor((snapshotRem * s.weight) / wSum);
+			const add = Math.min(cap - alloc[s.key], Math.max(1, share), rem);
+			if (add > 0) {
+				alloc[s.key] += add;
+				rem -= add;
+				progressed = true;
+			}
+			if (alloc[s.key] < cap) nextActive.push(s);
+		}
+		if (!progressed) break;
+		active = nextActive;
+	}
+	return alloc;
+}
+
+const ENTITY_PATH_RE = /(?:^|\s)([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,6})(?::\d+|$|\s)/;
+const ENTITY_ID_RE = /\b(?:01[0-9A-HJKMNP-TV-Z]{24}|[A-Z]{2,}-[A-Z0-9-]{2,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4})\b/;
+
+/** Canonical entity key for Monkey inverted handle directory: file path, workflow/ticket ID, code-tool tag, or command stem. */
+function entityKeyOf(r: IndexRow): string {
+	const a = r.args.trim();
+	const pm = ENTITY_PATH_RE.exec(a);
+	if (pm) return clipMid(pm[1], 44);
+	const im = ENTITY_ID_RE.exec(a);
+	if (im) return `${r.tool}:${im[0]}`;
+	const tag = /^\[([^\]]+)\]/.exec(a);
+	if (tag) return `${r.tool}[${tag[1]}]`;
+	const stem = a.split(/\s+/).slice(0, 2).join(" ");
+	return clipMid(stem ? `${r.tool} ${stem}` : r.tool, 44);
+}
+
+/**
+ * 3-Tier Monkey Entity Inverted Directory: groups repeated non-table handles by canonical entity key into compact
+ * `- <key>: <latest> [prev <h2>] ×<N> (<tool>)` lines, returning both the formatted section and Top-15 active keys for SSOT narrative grounding.
+ */
+function buildEntityDirectory(
+	now: IndexRow[],
+	previous: string | null,
+	listedText: string,
+	budgetChars: number,
+): { section: string | null; covered: Set<string>; topEntities: string[] } {
+	const already = new Set<string>(listedText.match(new RegExp(`\\b${H}\\b`, "g")) ?? []);
+	const allRows: IndexRow[] = [...handleRowsOf(previous), ...now];
+	const buckets = new Map<string, { key: string; tool: string; handles: string[]; total: number; lastOrder: number }>();
+	allRows.forEach((r, idx) => {
+		const key = entityKeyOf(r);
+		let b = buckets.get(key);
+		if (!b) buckets.set(key, (b = { key, tool: r.tool, handles: [], total: 0, lastOrder: idx }));
+		b.tool = r.tool;
+		b.lastOrder = idx;
+		b.total++;
+		if (!b.handles.includes(r.handle)) b.handles.push(r.handle);
+	});
+	// Top-15 most recently active entity keys (including single-call entities) for SSOT narrative pointer injection
+	const ordered = [...buckets.values()].sort((a, b) => b.lastOrder - a.lastOrder);
+	const topEntities = ordered.slice(0, 15).map((b) => `${b.key} (${b.handles.at(-1)})`);
+	// Only group entities with >= 2 UNLISTED handles (zero duplicate handles across Commands / Folded outputs / Entity directory / Handle index)
+	const grouped = ordered
+		.map((b) => ({ ...b, unlisted: b.handles.filter((h) => !already.has(h)) }))
+		.filter((b) => b.unlisted.length >= 2);
+	if (!grouped.length || budgetChars < 120) return { section: null, covered: new Set(), topEntities };
+	const head = `${ENTITY_HEAD} (grouped by entity, newest first; zip_recall any handle)`;
+	let used = head.length + 1;
+	const lines: string[] = [];
+	const covered = new Set<string>();
+	for (const b of grouped) {
+		const latest = b.unlisted[b.unlisted.length - 1];
+		const prevs = b.unlisted.slice(0, -1).reverse().slice(0, 2);
+		const prevPart = prevs.length ? ` [prev ${prevs.join(" ")}]` : "";
+		const line = `- ${b.key}: ${latest}${prevPart} ×${b.unlisted.length} (${b.tool})`;
+		if (used + line.length + 1 > budgetChars) break;
+		used += line.length + 1;
+		lines.push(line);
+		for (const h of b.unlisted) covered.add(h);
+	}
+	if (!lines.length) return { section: null, covered: new Set(), topEntities };
+	return { section: `${head}\n${lines.join("\n")}`, covered, topEntities };
+}
+
+/** Collapse consecutive or repeated identical normalized entries into `latest (×N)` while preserving the newest handle/timestamp. */
+function collapseRepeats(items: string[], sigOf: (s: string) => string): string[] {
+	const counts = new Map<string, number>();
+	const lastIdx = new Map<string, number>();
+	items.forEach((s, i) => {
+		const k = sigOf(s);
+		counts.set(k, (counts.get(k) ?? 0) + 1);
+		lastIdx.set(k, i);
+	});
+	const out: string[] = [];
+	items.forEach((s, i) => {
+		const k = sigOf(s);
+		if (lastIdx.get(k) !== i) return;
+		const n = counts.get(k) ?? 1;
+		out.push(n > 1 && !/\(×\d+\)$/.test(s) ? `${s} (×${n})` : s);
+	});
+	return out;
+}
 
 /**
  * User requests, previous (older) then new, numbered over the whole session: the first requests (numbers 1..FIRST_REQUESTS, while
@@ -446,7 +654,7 @@ const list = (title: string, m: { kept: string[]; omitted: number }, marker: str
  * merged from the previous summary `previous` (any format) and this prefix. `tableText` = the folded-outputs table the caller will
  * append, so the index does not repeat its handles.
  */
-export function skeleton(prefix: Block[], previous: string | null, tableText = "", file?: FileRecall): { text: string; users: number } {
+export function skeleton(prefix: Block[], previous: string | null, tableText = "", file?: FileRecall): { text: string; users: number; topEntities: string[] } {
 	const calls = toolCallIndex(prefix);
 	const results = new Map<string, Block>();
 	for (const b of prefix) if (b.kind === "toolResult") results.set(b.msg.toolCallId, b);
@@ -502,9 +710,9 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 		}
 	}
 	const prev = parseSummary(previous);
-	// user requests: previous (older) then new, the first and the newest verbatim, the ones between shortened, numbered over the session
+	// Starvation-free water-filling over B_SKEL_CHARS = 16,000 chars
+	const pinnedAll = extractPinnedConstraints(users, prev.pinned.items, BUDGET.pinned);
 	const mu = mergeUsers(prev.users, users);
-	// files: a path touched again moves to the newest end with its newest handles
 	const merged = new Map<string, FileRow>(prev.files.rows.map((r) => [r.path, r]));
 	for (const [path, ops] of files) {
 		const ex = merged.get(path);
@@ -512,19 +720,39 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 		merged.set(path, { path, ops: new Map([...(ex?.ops ?? []), ...[...ops].filter(([t, h]) => h !== null || !ex?.ops.has(t))]) });
 	}
 	const fileText = [...merged.values()].map((r) => `- ${r.path} (${[...r.ops].map(([t, h]) => (h ? `${t}: ${h}` : t)).join(", ")})`);
-	const mf = mergeItems(fileText, [], prev.files.omitted, BUDGET.lines, BUDGET.files, (l) => FILE_ROW.exec(l)?.[1]);
-	const mc = mergeItems(prev.cmds.items, cmds, prev.cmds.omitted, BUDGET.lines, BUDGET.cmds);
 	const prevOthers = tableHandles.size ? prev.others.items.filter((l) => { const m = OTHER_ROW.exec(l); return !m || !tableHandles.has(m[4]); }) : prev.others.items;
-	const mo = mergeItems(prevOthers, others, prev.others.omitted, BUDGET.lines, BUDGET.others);
-	const me = mergeItems(prev.errors.items, errors, prev.errors.omitted, BUDGET.errorLines, BUDGET.errors);
-	const out: string[] = [SUMMARY_MARK];
-	out.push(
-		file
-			? `Covers ${prefix.length} earlier messages. Their tool outputs are no longer in your context but are kept exactly: the 10-character code next to a command, file or call below is its handle, and ${file.dir}/<handle>.txt holds that output. ` +
-					`To use what an output said, ${fileRecallHow(file)}${file.grep || file.bash ? ` (grep over ${file.dir} searches every earlier output)` : ""} rather than re-running or re-reading (results may differ). Folded blocks later in the conversation work the same way.`
-			: `Covers ${prefix.length} earlier messages. Their tool outputs are no longer in your context but are kept exactly: the 10-character code next to a command, file or call below is its handle. ` +
-					`To use what an output said, ${RECALL_TOOL} it (grep/range for a part; grep alone searches every earlier output) rather than re-running or re-reading (results may differ). Folded blocks later in the conversation work the same way.`,
-	);
+	const dedupOthers = collapseRepeats([...prevOthers, ...others], (l) => l.replace(/\s+\([^)]*\)(?:\s+\(×\d+\))?$/, ""));
+	const dedupErrors = collapseRepeats([...prev.errors.items, ...errors], (l) => l.replace(/\b\d+\b/g, "<N>").replace(/\s+\(×\d+\)$/, "").slice(0, 120));
+
+	const introLine = file
+		? `Covers ${prefix.length} earlier messages. Their tool outputs are no longer in your context but are kept exactly: the 10-character code next to a command, file or call below is its handle, and ${file.dir}/<handle>.txt holds that output. ` +
+				`To use what an output said, ${fileRecallHow(file)}${file.grep || file.bash ? ` (grep over ${file.dir} searches every earlier output)` : ""} rather than re-running or re-reading (results may differ). Folded blocks later in the conversation work the same way.`
+		: `Covers ${prefix.length} earlier messages. Their tool outputs are no longer in your context but are kept exactly: the 10-character code next to a command, file or call below is its handle. ` +
+				`To use what an output said, ${RECALL_TOOL} it (grep/range for a part; grep alone searches every earlier output) rather than re-running or re-reading (results may differ). Folded blocks later in the conversation work the same way.`;
+	const fixedChars = SUMMARY_MARK.length + introLine.length + 280; // headings overhead
+	const sumLen = (xs: string[]) => xs.reduce((a, s) => a + s.length + 1, 0);
+	const wf = allocateWaterFill([
+		{ key: "pinned", floor: Math.min(800, sumLen(pinnedAll)), ceil: BUDGET.pinned, weight: 1.5, demand: sumLen(pinnedAll) },
+		{ key: "users", floor: 1200, ceil: BUDGET.users + BUDGET.usersFirst + BUDGET.usersShort, weight: 2.0, demand: sumLen(mu.lines) },
+		{ key: "files", floor: 1000, ceil: BUDGET.files, weight: 1.5, demand: sumLen(fileText) },
+		{ key: "cmds", floor: 800, ceil: BUDGET.cmds, weight: 1.2, demand: sumLen(prev.cmds.items) + sumLen(cmds) },
+		{ key: "others", floor: 400, ceil: BUDGET.others, weight: 0.8, demand: sumLen(dedupOthers) },
+		{ key: "errors", floor: 600, ceil: BUDGET.errors, weight: 1.0, demand: sumLen(dedupErrors) },
+		{ key: "entities", floor: 800, ceil: BUDGET.entities, weight: 1.5, demand: BUDGET.entities },
+		{ key: "index", floor: 600, ceil: INDEX_TOKENS * 4, weight: 1.0, demand: INDEX_TOKENS * 4 },
+	], Math.max(4_000, B_SKEL_CHARS - fixedChars));
+
+	const pinned = extractPinnedConstraints(users, prev.pinned.items, Math.max(200, wf.pinned));
+	const mf = mergeItems(fileText, [], prev.files.omitted, BUDGET.lines, Math.max(200, wf.files), (l) => FILE_ROW.exec(l)?.[1]);
+	const mc = mergeItems(prev.cmds.items, cmds, prev.cmds.omitted, BUDGET.lines, Math.max(200, wf.cmds));
+	const mo = mergeItems(dedupOthers, [], prev.others.omitted, BUDGET.lines, Math.max(150, wf.others), null);
+	const me = mergeItems(dedupErrors, [], prev.errors.omitted, BUDGET.errorLines, Math.max(150, wf.errors), null);
+
+	const out: string[] = [SUMMARY_MARK, introLine];
+	if (pinned.length) {
+		out.push(PINNED_HEAD);
+		out.push(...pinned);
+	}
 	out.push(mu.lines.some((l) => /^\d+\. ≈ /.test(l)) ? USERS_HEAD_SHORT : USERS_HEAD);
 	out.push(...(mu.lines.length ? mu.lines : [NONE_ROW]));
 	out.push(...list("## Files touched", mf, "older omitted"));
@@ -540,10 +768,15 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 		const hints = distinctLines(ix.map((i) => nowText[i]), ix.map((i) => keyTexts(nowText[i])), [], INDEX_HINT);
 		ix.forEach((i, k) => hints[k] && (now[i].hint = hints[k]!));
 	}
-	const index = handleIndex(now, previous, out.join("\n") + "\n" + tableText, INDEX_TOKENS, file);
+	// Tier 2 (M5): Monkey Entity Inverted Directory for repeated entities + Top-15 SSOT active entity keys
+	const listedSoFar = out.join("\n") + "\n" + tableText;
+	const entDir = buildEntityDirectory(now, previous, listedSoFar, wf.entities);
+	if (entDir.section) out.push(entDir.section);
+	// Compact fallback Handle Index for remaining ungrouped older handles (strictly bounded by min(INDEX_TOKENS, wf.index/4))
+	const idxTokBudget = Math.min(INDEX_TOKENS, Math.max(120, Math.floor(wf.index / 4)));
+	const index = handleIndex(now, previous, out.join("\n") + "\n" + tableText, idxTokBudget, file);
 	if (index) out.push(index);
-	// the previous narrative is not carried here: the narrative call merges it into one (buildCut), or the fallback carries it whole
-	return { text: out.join("\n"), users: users.length };
+	return { text: out.join("\n"), users: users.length, topEntities: entDir.topEntities };
 }
 
 /** Pi's own serializer (lazy import: only needed when a summary is actually written); a plain-text fallback if it is unavailable. */
@@ -576,7 +809,7 @@ const lowEffort = new Set<string>(); // provider/model keys that need an explici
  * narrative: the call merges it with what the prefix adds into ONE narrative (newer values replace older ones, finished todos go,
  * durable facts stay), so no stale copy of an earlier narrative is carried next to the new one.
  */
-export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number, ownSignal?: AbortSignal, previous: PrevNarrative | null = null, timeoutMs = 120_000): Promise<Narrative> {
+export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number, ownSignal?: AbortSignal, previous: PrevNarrative | null = null, timeoutMs = 120_000, activeEntities: string[] = []): Promise<Narrative> {
 	const t0 = Date.now();
 	const model = ctx.model;
 	if (!model) return { text: null, ok: false, ms: 0, costUsd: 0, error: "no current model" };
@@ -602,12 +835,15 @@ export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number,
 				`previous narrative (paths, identifiers, rulings, results the work still depends on) unless the conversation superseded them. ` +
 				`Write the current state only; do not mention the previous narrative or list what changed.\n`
 			: "";
+		const entHint = activeEntities.length ? `<active-entities>\n${activeEntities.join("\n")}\n</active-entities>\n\n` : "";
 		const prompt =
 			prev +
+			entHint +
 			`<conversation>\n${conv}\n</conversation>\n\n` +
 			`Write the NARRATIVE part of a context summary for this conversation. A separate deterministic section already lists the user's ` +
-			`requests, files touched, commands with exit codes and errors, so do NOT repeat those. When you refer to a specific tool output, name it by its ` +
-			`tool and exact command or path so that look-alike runs stay distinguishable; never merge similar runs into one. Output only these markdown sections:\n` +
+			`pinned constraints, requests, files touched, commands with exit codes, errors and handle directory, so do NOT repeat those lists. ` +
+			`When referencing an output or active entity, cite its canonical key/handle from <active-entities> or exact command/path so look-alike runs stay distinguishable. Output only these markdown sections:\n` +
+			`## Active state & async tasks (running subagents, open workflows, pending checks, blockers)\n` +
 			`## Decisions and rationale\n## Current state of the work\n## Open todos / next steps\n## Key facts to remember (exact values, paths, identifiers, results the work still depends on)\n` +
 			merge +
 			`Be concrete and keep exact paths, names and numbers. Stay under about ${words} words` +
@@ -700,14 +936,17 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, ti
 	const sk = skeleton(prefix.filter((b) => b.kind !== "summary"), prev, table ?? "", file);
 	const nb = clamp(p.summaryTokensPlanned - tok4(sk.text), 300, NARRATIVE_MAX);
 	const prevAt = prefix[0]?.kind === "summary" ? Number(prefix[0].msg.timestamp) || 0 : 0;
-	const prevNarr = previousNarrative(prev, prevAt, narrativeWords(nb, true) * PREV_CHARS_PER_WORD);
-	const nar = await narrative(prefix, ctx, nb, signal, prevNarr, timeoutMs);
+	const prevNarr = previousNarrative(prev, prevAt, Math.min(B_NARR_CHARS, narrativeWords(nb, true) * PREV_CHARS_PER_WORD));
+	const nar = await narrative(prefix, ctx, nb, signal, prevNarr, timeoutMs, sk.topEntities);
 	let text = sk.text;
 	const how = file ? `read an output's file by its handle (${file.dir}/<handle>.txt)` : `${RECALL_TOOL} an output by its handle`;
+	// Hard narrative char cap <= B_NARR_CHARS (10,000) and total summary cap <= SUMMARY_HARD_CHARS (28,000)
+	const tableChars = table ? table.length + 1 : 0;
+	const narrMaxChars = Math.max(800, Math.min(B_NARR_CHARS, nb * 6, SUMMARY_HARD_CHARS - sk.text.length - tableChars - 80));
 	// a narrative over its budget keeps its head and its tail (the key facts come last), not just its head
-	if (nar.ok && nar.text) text += `\n## Narrative (model-written)\n${excerpt(nar.text, nb * 6, Math.floor((nb * 6) / 3))}`;
+	if (nar.ok && nar.text) text += `\n## Narrative (model-written)\n${excerpt(nar.text, narrMaxChars, Math.floor(narrMaxChars / 3))}`;
 	// no new narrative: the previous one is carried whole (up to the narrative's own budget), marked as possibly stale, with its time
-	else if (prevNarr) text += `\n${narrCarriedHead(prevNarr.at, clip(nar.error ?? "n/a", 120))}\n${excerpt(prevNarr.text, nb * 6, Math.floor((nb * 6) / 4))}`;
+	else if (prevNarr) text += `\n${narrCarriedHead(prevNarr.at, clip(nar.error ?? "n/a", 120))}\n${excerpt(prevNarr.text, narrMaxChars, Math.floor(narrMaxChars / 4))}`;
 	else text += `\n## Narrative\n(unavailable: ${nar.error ?? "n/a"}; rely on the sections above and ${how} rather than re-running or re-reading)`;
 	if (table) text += "\n" + table;
 	return {

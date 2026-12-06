@@ -458,3 +458,87 @@ describe("driven runs (an extension's triggerTurn message): turn boundaries", ()
 		expect(kept.length).toBeLessThan(p.blocks.length / 2);
 	});
 });
+
+describe("Gate G4 (M6): single-turn stale-read priority folding + Landmine 1 guard verification", () => {
+	const tc = (id: string, cid: string, name: string, args: Any) => {
+		const m = { role: "assistant", content: [{ type: "toolCall", id: cid, name, arguments: args }] };
+		return { sourceEntry: { id, type: "message", message: m }, messages: [m] };
+	};
+	const tr = (id: string, cid: string, name: string, text: string, isError = false) => {
+		const m = { role: "toolResult", toolCallId: cid, toolName: name, isError, content: [{ type: "text", text }] };
+		return { sourceEntry: { id, type: "message", message: m }, messages: [m] };
+	};
+
+	test("single-turn subagent: overwritten read folds after K_COOL=6 and passes checkEdits, while >200-line full read and disjoint slice stay protected", async () => {
+		const { staleReadIndices, toolCallIndex } = await import("../src/plan.ts");
+		const { checkEdits } = await import("../src/core.ts");
+		const smallFile = Array.from({ length: 60 }, (_, i) => `const line_${i} = ${i}; // ${"x".repeat(80)}`).join("\n");
+		const largeFile = Array.from({ length: 260 }, (_, i) => `const big_${i} = ${i}; // ${"y".repeat(40)}`).join("\n");
+		const sliceA = Array.from({ length: 40 }, (_, i) => `const sliceA_${i} = ${i}; // ${"a".repeat(80)}`).join("\n");
+		const sliceB = Array.from({ length: 40 }, (_, i) => `const sliceB_${i} = ${i}; // ${"b".repeat(80)}`).join("\n");
+		const e: Any[] = [
+			U("u1", "single-turn subagent task"),
+			// 1. Small full read (60 lines <= 200) -> later edited -> STALE after age >= 6
+			tc("a0", "c0", "read", { path: "src/small.ts" }), tr("r0", "c0", "read", smallFile),
+			// 2. Large full read (260 lines > 200) -> single 1-line local edit -> MUST NOT BE STALE
+			tc("a1", "c1", "read", { path: "src/large.ts" }), tr("r1", "c1", "read", largeFile),
+			// 3. Slice read offset=1 limit=40 -> edited in sliceA -> STALE after age >= 6
+			tc("a2", "c2", "read", { path: "src/sliced.ts", offset: 1, limit: 40 }), tr("r2", "c2", "read", sliceA),
+			// 4. Disjoint slice read offset=100 limit=40 -> edit only touched sliceA -> MUST NOT BE STALE
+			tc("a3", "c3", "read", { path: "src/sliced.ts", offset: 100, limit: 40 }), tr("r3", "c3", "read", sliceB),
+			// 5. Errored read -> superseded by clean read -> STALE immediately (K_COOL = 0)
+			tc("a4", "c4", "read", { path: "src/err.ts" }), tr("r4", "c4", "read", "ENOENT error ".repeat(200), true),
+			tc("a5", "c5", "read", { path: "src/err.ts" }), tr("r5", "c5", "read", "fixed contents ".repeat(200), false),
+			// Edits
+			tc("a6", "c6", "edit", { path: "src/small.ts", oldText: "const line_5 = 5;", newText: "const line_5 = 55;" }), tr("r6", "c6", "edit", "ok"),
+			tc("a7", "c7", "edit", { path: "src/large.ts", oldText: "const big_20 = 20;", newText: "const big_20 = 200;" }), tr("r7", "c7", "edit", "ok"),
+			tc("a8", "c8", "edit", { path: "src/sliced.ts", oldText: "const sliceA_3 = 3;", newText: "const sliceA_3 = 33;" }), tr("r8", "c8", "edit", "ok"),
+			// Advance 6 assistant requests so age >= 6 on r0..r3 (all still inside userTurn 1!)
+			tc("a9", "c9", "bash", { command: "echo 1" }), tr("r9", "c9", "bash", "1"),
+			tc("a10", "c10", "bash", { command: "echo 2" }), tr("r10", "c10", "bash", "2"),
+			tc("a11", "c11", "bash", { command: "echo 3" }), tr("r11", "c11", "bash", "3"),
+			tc("a12", "c12", "bash", { command: "echo 4" }), tr("r12", "c12", "bash", "4"),
+			tc("a13", "c13", "bash", { command: "echo 5" }), tr("r13", "c13", "bash", "5"),
+			tc("a14", "c14", "bash", { command: "echo 6" }), tr("r14", "c14", "bash", "6"),
+			A("a15"),
+		];
+		const blocks = buildBlocks(e);
+		const stale = staleReadIndices(blocks, toolCallIndex(blocks), "/work");
+		const staleIds = [...stale].map((i) => blocks[i].entryId);
+		expect(staleIds).toContain("r0"); // small full read overwritten
+		expect(staleIds).toContain("r2"); // overlapping slice overwritten
+		expect(staleIds).toContain("r4"); // errored read superseded
+		expect(staleIds).not.toContain("r1"); // >200-line full read protected from single local edit!
+		expect(staleIds).not.toContain("r3"); // disjoint slice protected!
+		// Planner folds stale reads inside single-turn subagent AND guard checkEdits approves them (Landmine 1!)
+		const p = planContext(e, { cwd: "/work", coldCap: 2_000, promptPending: false })!;
+		expect(p).not.toBeNull();
+		const foldedIds = p.folds.map((f) => f.entryId);
+		expect(foldedIds).toContain("r0");
+		expect(foldedIds).toContain("r2");
+		expect(foldedIds).not.toContain("r1");
+		expect(foldedIds).not.toContain("r3");
+		expect(checkEdits(p.blocks, p.userTurns, p.folds, null, "/work")).toBeNull();
+	});
+
+	test("causalShield: recent error mentioning the file shields its stale read from eviction", async () => {
+		const { staleReadIndices, toolCallIndex } = await import("../src/plan.ts");
+		const smallFile = Array.from({ length: 40 }, (_, i) => `const x_${i} = ${i}; // ${"z".repeat(80)}`).join("\n");
+		const e: Any[] = [
+			U("u1", "fix bug"),
+			tc("a0", "c0", "read", { path: "src/buggy.ts" }), tr("r0", "c0", "read", smallFile),
+			tc("a1", "c1", "write", { path: "src/buggy.ts", content: "broken" }), tr("r1", "c1", "write", "ok"),
+			tc("a2", "c2", "bash", { command: "echo 1" }), tr("r2", "c2", "bash", "1"),
+			tc("a3", "c3", "bash", { command: "echo 2" }), tr("r3", "c3", "bash", "2"),
+			tc("a4", "c4", "bash", { command: "echo 3" }), tr("r4", "c4", "bash", "3"),
+			tc("a5", "c5", "bash", { command: "echo 4" }), tr("r5", "c5", "bash", "4"),
+			tc("a6", "c6", "bash", { command: "echo 5" }), tr("r6", "c6", "bash", "5"),
+			// Recent failing test mentioning src/buggy.ts (age < 6) shields r0!
+			tc("a7", "c7", "bash", { command: "bun test" }), tr("r7", "c7", "bash", "TypeError in src/buggy.ts:12", true),
+			A("a8"),
+		];
+		const blocks = buildBlocks(e);
+		const stale = staleReadIndices(blocks, toolCallIndex(blocks), "/work");
+		expect(stale.size).toBe(0);
+	});
+});

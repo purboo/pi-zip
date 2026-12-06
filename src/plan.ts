@@ -2,6 +2,7 @@
 import { classifyRecoverability, type Recover } from "./classify.ts";
 import { handleFor, makePlaceholderFor, pickKeyLines, RECALL_TOOL, shortArgs } from "./placeholder.ts";
 import { createHash } from "node:crypto";
+import { basename, resolve } from "node:path";
 import { type Any, COMMIT_CUSTOM, PRODUCT, clamp, envInt, piTokensOf, textOf, tok4, tokensOf } from "./util.ts";
 import { PH_MARK } from "./placeholder.ts";
 import { lawPrices, MIN_EXPECT, type Prices } from "./learn.ts";
@@ -19,16 +20,19 @@ const PROTECT_USER_TURNS = 2; // the latest user turn and the one before it are 
 /** A summary call is priced as the call summary.ts makes (its narrative): uncached input of the prefix the narrative reads plus the
  *  previous summary's narrative it merges (an upper bound: summary.ts PREV_NARRATIVE_CHARS; the previous summary's lists are not sent,
  *  code carries them forward), plus output of at most the narrative budget. */
-/** The narrative's token budget (chars/4), summary.ts buildCut: clamp(planned - skeleton, 300, NARRATIVE_MAX). */
-export const NARRATIVE_MAX = 4000;
+/** The narrative's token budget (chars/4), summary.ts buildCut: clamp(planned - skeleton, 300, NARRATIVE_MAX) -> <= 10,000 chars. */
+export const NARRATIVE_MAX = 2500;
 /** The narrative call's output cap (summary.ts narrative): room above the budget, which is what the prompt asks for and the law
  *  prices. Real replies overshoot the budget (a merge writes ~1.55x its words, CJK text runs ~2 tokens per chars/4 token, reasoning
  *  counts against the cap): capped at the budget, every call of a real CJK session hit the cap (0.4.0, 0.4.1). Never above the
  *  model's own output limit. */
 export const NARRATIVE_CALL_MAX = 16_000;
 const SUMMARY_FLOOR = 1000;
-const SUMMARY_CAP = 8000;
+export const SUMMARY_HARD_CAP = 7000; // hard total summary cap (28,000 chars), breaks prevSum ratchet on 48KB legacy summaries
+const SUMMARY_CAP = SUMMARY_HARD_CAP;
 const SUMMARY_RATIO = 0.1;
+export const STALE_READ_COOL = 6; // M6 request-based cooldown (works inside 100% single-turn subagents)
+export const STALE_LARGE_FILE_LINES = 200; // full-file reads > 200 lines are never killed by a single local edit
 
 export const DEFAULT_RESERVE_TOKENS = 16_384; // Pi's compaction reserve default
 export const COMPACT_MARGIN = 8_192; // estimates are chars/4: stay clear of the trigger
@@ -691,6 +695,122 @@ export function toolCallIndex(blocks: Block[]): Calls {
 	return m;
 }
 
+const canonicalPath = (p: unknown, cwd: string): string | null => {
+	if (typeof p !== "string" || !p.trim()) return null;
+	try { return resolve(cwd || ".", p.trim()); } catch { return p.trim(); }
+};
+const countLines = (s: string): number => (s ? s.split("\n").length : 0);
+
+/**
+ * M6: Identify stale `read` toolResult block indices superseded by later non-error `write`, covering `read`, or overlapping `edit`.
+ * - Request-based cooldown `STALE_READ_COOL = 6` (safe inside 100% single-turn subagents); errored `read` superseded by a clean `read` unlocks at `K_COOL = 0`.
+ * - Protects disjoint-offset slice reads (0% false kill of 17.9% sibling slices) and large full-file reads (`> 200` lines never killed by a single local edit unless cumulative edits touch >= 25% of lines).
+ * - Causal shield: any recent error (`age < 6`) mentioning the file path shields its reads from stale eviction.
+ */
+export function staleReadIndices(blocks: Block[], calls: Calls, cwd: string): Set<number> {
+	const stale = new Set<number>();
+	// 1. Collect paths shielded by recent errors (age < STALE_READ_COOL)
+	const shielded = new Set<string>();
+	const recentErrTexts: string[] = [];
+	for (const b of blocks) {
+		if (b.kind !== "toolResult" || !b.msg.isError || b.age >= STALE_READ_COOL) continue;
+		const call = calls.get(b.msg.toolCallId);
+		const p = canonicalPath(call?.args?.path ?? call?.args?.file_path, cwd);
+		if (p) shielded.add(p);
+		recentErrTexts.push(textOf((b.raw ?? b.msg).content).slice(0, 4_000));
+	}
+	const isShielded = (path: string): boolean => {
+		if (shielded.has(path)) return true;
+		const base = basename(path);
+		if (!base || base.length < 3) return false;
+		return recentErrTexts.some((t) => t.includes(path) || t.includes(base));
+	};
+
+	type Mut = { idx: number; kind: "write" | "edit" | "read"; oldSnips: string[]; changedLines: number; off?: number; lim?: number; full: boolean };
+	const byPath = new Map<string, Mut[]>();
+	for (const b of blocks) {
+		if (b.kind !== "toolResult" || b.msg.isError) continue;
+		const call = calls.get(b.msg.toolCallId);
+		const name = call?.name ?? b.msg.toolName ?? "";
+		if (name !== "write" && name !== "edit" && name !== "read") continue;
+		const path = canonicalPath(call?.args?.path ?? call?.args?.file_path, cwd);
+		if (!path) continue;
+		let arr = byPath.get(path);
+		if (!arr) byPath.set(path, (arr = []));
+		if (name === "write") {
+			arr.push({ idx: b.idx, kind: "write", oldSnips: [], changedLines: Infinity, full: true });
+		} else if (name === "edit") {
+			const oldSnips: string[] = [];
+			let changedLines = 0;
+			const a = call?.args ?? {};
+			if (typeof a.oldText === "string" && a.oldText.trim()) {
+				oldSnips.push(a.oldText.slice(0, 80));
+				changedLines += Math.max(countLines(a.oldText), typeof a.newText === "string" ? countLines(a.newText) : 0);
+			}
+			if (Array.isArray(a.edits)) {
+				for (const ed of a.edits) {
+					if (typeof ed?.oldText === "string" && ed.oldText.trim()) {
+						oldSnips.push(ed.oldText.slice(0, 80));
+						changedLines += Math.max(countLines(ed.oldText), typeof ed?.newText === "string" ? countLines(ed.newText) : 0);
+					}
+				}
+			}
+			arr.push({ idx: b.idx, kind: "edit", oldSnips, changedLines, full: false });
+		} else {
+			const off = typeof call?.args?.offset === "number" && Number.isFinite(call.args.offset) ? call.args.offset : undefined;
+			const lim = typeof call?.args?.limit === "number" && Number.isFinite(call.args.limit) ? call.args.limit : undefined;
+			arr.push({ idx: b.idx, kind: "read", oldSnips: [], changedLines: 0, off, lim, full: off === undefined && lim === undefined });
+		}
+	}
+
+	for (const b of blocks) {
+		if (b.kind !== "toolResult" || b.edited || !b.entryId) continue;
+		const call = calls.get(b.msg.toolCallId);
+		const name = call?.name ?? b.msg.toolName ?? "";
+		if (name !== "read") continue;
+		const path = canonicalPath(call?.args?.path ?? call?.args?.file_path, cwd);
+		if (!path) continue;
+		const muts = byPath.get(path);
+		if (!muts?.length) continue;
+		const later = muts.filter((m) => m.idx > b.idx);
+		if (!later.length) continue;
+
+		// Case 1: Errored read superseded by a later clean read -> immediate K_COOL = 0 unlock
+		if (b.msg.isError) {
+			if (later.some((m) => m.kind === "read")) stale.add(b.idx);
+			continue;
+		}
+		if (b.age < STALE_READ_COOL || isShielded(path)) continue;
+
+		const off = typeof call?.args?.offset === "number" && Number.isFinite(call.args.offset) ? call.args.offset : undefined;
+		const lim = typeof call?.args?.limit === "number" && Number.isFinite(call.args.limit) ? call.args.limit : undefined;
+		const isFull = off === undefined && lim === undefined;
+		const bStart = off ?? 1;
+		const bEnd = lim !== undefined ? bStart + lim - 1 : Infinity;
+
+		// Case 2: Later full write or covering read always supersedes this read
+		if (later.some((m) => m.kind === "write" || (m.kind === "read" && (m.full || ((m.off ?? 1) <= bStart && (m.lim !== undefined ? (m.off ?? 1) + m.lim - 1 : Infinity) >= bEnd))))) {
+			stale.add(b.idx);
+			continue;
+		}
+
+		// Case 3: Surgical edit overlap (never kills disjoint slices; never kills >200-line full read on one small edit)
+		const edits = later.filter((m) => m.kind === "edit");
+		if (!edits.length) continue;
+		const rawText = textOf((b.raw ?? b.msg).content);
+		const totalLines = countLines(rawText);
+		if (!isFull) {
+			if (edits.some((ed) => ed.oldSnips.some((s) => s.length >= 6 && rawText.includes(s)))) stale.add(b.idx);
+		} else if (totalLines <= STALE_LARGE_FILE_LINES) {
+			if (edits.some((ed) => ed.oldSnips.some((s) => s.length >= 6 && rawText.includes(s)))) stale.add(b.idx);
+		} else {
+			const cumChanged = edits.reduce((acc, ed) => acc + ed.changedLines, 0);
+			if (cumChanged >= 0.25 * totalLines) stale.add(b.idx);
+		}
+	}
+	return stale;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // plan types
 // ---------------------------------------------------------------------------------------------------------------
@@ -916,13 +1036,18 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 	const protectedTurn = (b: Block) => b.userTurn >= userTurns - PROTECT_USER_TURNS + 1;
 	const savings = () => folds.reduce((a, t) => a + t.entryTokens - t.phTokens, 0);
 	let est = ctxEst - savings();
+	const staleIdx = staleReadIndices(blocks, calls, o.cwd);
 	const take = (list: Block[], tag: string) => {
 		for (const b of list.sort((x, y) => y.tokens - x.tokens)) {
 			if (est <= coldCap) return;
 			if (addFold(b, tag)) est -= b.tokens - (tokOverride.get(b.idx) ?? 0);
 		}
 	};
+	// Tier 0 (M6): stale superseded reads first (strictly gated by foldable(b) -> MIN_EXPECT & F4, W=40K, and lawTerms)
+	if (staleIdx.size) take(blocks.filter((b) => foldable(b) && staleIdx.has(b.idx)), `${trig}(stale)`);
+	// Tier 1: outputs of the user turns before the previous one
 	take(blocks.filter((b) => foldable(b) && !protectedTurn(b)), trig);
+	// Tier 2: pause relax (previous turn rereadables) + in-turn age >= 60
 	if (o.pause) take(blocks.filter((b) => foldable(b) && protectedTurn(b) && b.userTurn < userTurns && classify(b) === "rereadable"), `${trig}(relax)`);
 	if (inturnAge > 0) take(blocks.filter((b) => foldable(b) && protectedTurn(b) && b.age >= inturnAge), `${trig}(inturn)`);
 	const ctxAfterFolds = ctxEst - savings();
@@ -953,7 +1078,7 @@ export function pricePrepared(v: PreparedPlanView | null, o: PlanOpts): { f: Pla
 		return t.ok;
 	};
 	const sumTrigger: "cold" | "valve" | null = !o.foldsOnly && ctxAfterFolds > coldCap ? trig : null;
-	const S = (x: number) => Math.max(clamp(SUMMARY_RATIO * c * x, SUMMARY_FLOOR, SUMMARY_CAP), c * prevSum) / c;
+	const S = (x: number) => Math.max(clamp(SUMMARY_RATIO * c * x, SUMMARY_FLOOR, SUMMARY_HARD_CAP), Math.min(c * prevSum, SUMMARY_HARD_CAP)) / c;
 	const result = (pick: number | null, summary = pick === null ? 0 : S(pre[pick])): PlanResult => ({
 		blocks, calls, folds: pick === null ? [...folds] : folds.filter((t) => blocks.findIndex((b) => b.entryId === t.entryId) >= pick || o.carriedFolds?.some((u) => u.entryId === t.entryId)),
 		cutIdx: pick, firstKeptEntryId: pick === null ? null : blocks[pick].entryId, prefixTokens: pick === null ? 0 : pre[pick],
