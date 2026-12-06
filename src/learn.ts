@@ -1,5 +1,5 @@
 // What the prompt cache costs and how long it lives, learned from the provider's own usage reports. Counts only, never content.
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { type Any, clamp } from "./util.ts";
@@ -33,22 +33,70 @@ export function lawPrices(cls: CacheClass | undefined, longTier: boolean): Price
  *  from the declared TTL (a cache seen alive at 110 min says nothing about 156 min). */
 export const GAP_EDGES = [30, 60, 120, 180, 240, 300, 330, 360, 420, 480, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200];
 export const HALF_LIFE = 16; // observations per bin: old evidence counts half after 16 newer ones in the same bin (a provider may change its TTL)
-// The declared TTL as pseudo-observations. Asymmetric because the signal is: a read of the re-sent prefix cannot happen on a dead cache,
-// but warm misses do (GLM 4-9%, glm-flash ~22%, research round 5). Beyond the TTL one clean read overrides it (weight 1/4: one hit -> 0.8);
-// inside it a lone miss does not (weight 2: one miss -> 0.67, two -> 0.5, three -> 0.4). Otherwise one random miss flips a warm bin to
-// dead, the next returns there fold, and a miss right after a fold is censored: nothing would ever correct it (live smoke, glm-5.3-flash).
+export const WALL_HALF_LIFE_MS = 7 * 86_400_000; // 7-day wall-clock half-life so stale regime counts decay even during quiet stretches
+const ECUSUM_THETA = 30;
+const ECUSUM_MIN_N = 5;
+const ECUSUM_SOFT_RESET = 0.15;
 const PRIOR_WEIGHT = { alive: 2, dead: 0.25 };
-// Prefix tokens a sample needs: far above the shared prefix other sessions keep warm (system prompt + tools, ~2-4K; live GLM reads on dead
-// caches: 0 / 704 / 1792 / 3200). Also the head every edit leaves untouched on an automatic cache (plan.ts), so returns stay observable.
 export const MIN_EXPECT = 8192;
 
 export interface Entry { cls?: CacheClass; bins: Record<string, [number, number]>; n: number; call?: { ms: number; tokens: number } } // bin index -> [alive, dead] (decayed counts)
-interface File { v: 1; models: Record<string, Entry> }
+export interface BinMeta { lastTs: number; n: number; eDown: number; eUp: number }
+export interface SysKillStat { hit: number; total: number; lastTs: number }
+export interface CallRateStat { mu: number; mad: number; n: number; lastTs: number } // ms per 1K prefix tokens
+export interface StatsMeta {
+	binMeta: Record<string, Record<string, BinMeta>>;
+	sysKill: Record<string, SysKillStat>;
+	callRate: Record<string, CallRateStat>;
+	sessionLen: { tui: number[]; "non-tui": number[] };
+}
+interface WalState { offsets: Record<string, number> }
+export interface StatsFile { v: 1; models: Record<string, Entry> }
+
+const META_SYM = Symbol("pi-zip.stats.meta");
+const WAL_SYM = Symbol("pi-zip.stats.wal");
+const PROCESS_START_TS = Date.now().toString(36);
+const SHARD_NAME = `events.${process.pid}.${PROCESS_START_TS}.ndjson`;
+const SHARD_RE = /^events\.(\d+)\.[a-z0-9]+\.ndjson$/;
+const LEASE_MS = 10_000;
+const WIN_DEAD_SHARD_MS = 120_000;
+const WAL_COMPACT_SHARDS = 16;
+const WAL_COMPACT_BYTES = 256 * 1024;
+const WAL_COMPACT_EVENTS = 64;
+const CACHE_TTL_MS = 5_000;
+const SESSION_LEN_CAP = 64;
+export const HAZARD_MAX = 0.05;
+const HAZARD_PRIOR: Record<"tui" | "non-tui", number> = { tui: 0.001, "non-tui": 0.025 };
+
+interface WalEvent {
+	v: 2;
+	ts: number;
+	k: string;
+	ex?: 1;
+	tot?: number;
+	b?: number;
+	a?: 0 | 1;
+	sk?: 0 | 1;
+	call?: [number, number];
+	mode?: "tui" | "non-tui";
+	n?: number;
+}
+
+const emptyMeta = (): StatsMeta => ({ binMeta: {}, sysKill: {}, callRate: {}, sessionLen: { tui: [], "non-tui": [] } });
+const attachMeta = (f: StatsFile, meta: StatsMeta, wal?: WalState): StatsFile => {
+	Object.defineProperty(f, META_SYM, { value: meta, enumerable: false, configurable: true });
+	if (wal) Object.defineProperty(f, WAL_SYM, { value: wal, enumerable: false, configurable: true });
+	return f;
+};
+export const statsMetaOf = (f: StatsFile | undefined): StatsMeta => ((f as Any)?.[META_SYM] as StatsMeta | undefined) ?? emptyMeta();
+const walStateOf = (f: StatsFile | undefined): WalState | undefined => (f as Any)?.[WAL_SYM] as WalState | undefined;
 
 /** Pi's agent directory (settings.json, sessions): PI_CODING_AGENT_DIR, else ~/.pi/agent. */
 export const agentDir = (): string => process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 
 export const statsPath = (): string => process.env.PI_ZIP_CACHE_STATS || join(agentDir(), "pi-zip", "cache-survival.json");
+
+export const walDirFor = (path = statsPath()): string => join(dirname(path), `.${basename(path)}.wal`);
 
 /** ES2023's Array.prototype.findLastIndex (Node >= 18 and Bun have it); tsconfig's lib is ES2022, so it is typed here (types only). */
 interface FindLastIndex { findLastIndex(predicate: (value: number, index: number) => boolean): number }
@@ -56,23 +104,271 @@ export const binOf = (gapS: number): number => {
 	const i = (GAP_EDGES as number[] & FindLastIndex).findLastIndex((e) => gapS >= e);
 	return i >= GAP_EDGES.length - 1 ? -1 : i; // -1 = below the first edge or at/above the last: not recorded
 };
-const fin = (x: Any) => typeof x === "number" && Number.isFinite(x) && x >= 0;
+const fin = (x: Any): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0;
 
-/** The persisted stats; a missing, unreadable or malformed file is ignored (empty). */
-export function loadStats(path = statsPath()): File {
+function parseMeta(raw: Any): StatsMeta {
+	const m = emptyMeta();
+	if (!raw || typeof raw !== "object") return m;
+	if (raw.binMeta && typeof raw.binMeta === "object") {
+		for (const [k, bm] of Object.entries<Any>(raw.binMeta)) {
+			if (!bm || typeof bm !== "object") continue;
+			const out: Record<string, BinMeta> = {};
+			for (const [b, v] of Object.entries<Any>(bm)) {
+				if (v && fin(v.lastTs) && fin(v.n) && fin(v.eDown) && fin(v.eUp)) {
+					out[b] = { lastTs: v.lastTs, n: v.n, eDown: Math.max(1, v.eDown), eUp: Math.max(1, v.eUp) };
+				}
+			}
+			if (Object.keys(out).length) m.binMeta[k] = out;
+		}
+	}
+	if (raw.sysKill && typeof raw.sysKill === "object") {
+		for (const [k, v] of Object.entries<Any>(raw.sysKill)) {
+			if (v && fin(v.hit) && fin(v.total) && fin(v.lastTs)) m.sysKill[k] = { hit: v.hit, total: v.total, lastTs: v.lastTs };
+		}
+	}
+	if (raw.callRate && typeof raw.callRate === "object") {
+		for (const [k, v] of Object.entries<Any>(raw.callRate)) {
+			if (v && fin(v.mu) && fin(v.mad) && fin(v.n) && fin(v.lastTs)) m.callRate[k] = { mu: v.mu, mad: v.mad, n: v.n, lastTs: v.lastTs };
+		}
+	}
+	if (raw.sessionLen && typeof raw.sessionLen === "object") {
+		for (const mode of ["tui", "non-tui"] as const) {
+			const arr = raw.sessionLen[mode];
+			if (Array.isArray(arr)) m.sessionLen[mode] = arr.filter((x: Any) => fin(x) && x >= 1).slice(-SESSION_LEN_CAP);
+		}
+	}
+	return m;
+}
+
+function parseSnapshot(path: string): { file: StatsFile; meta: StatsMeta; wal?: WalState; valid: boolean; exists: boolean; mtimeMs: number; mtimeNs: bigint; size: number } {
+	let st: ReturnType<typeof statSync> | undefined;
+	let mtimeNs = 0n;
+	try {
+		st = statSync(path);
+		mtimeNs = statSync(path, { bigint: true }).mtimeNs;
+	} catch { return { file: attachMeta({ v: 1, models: {} }, emptyMeta()), meta: emptyMeta(), valid: false, exists: false, mtimeMs: 0, mtimeNs: 0n, size: 0 }; }
 	try {
 		const j = JSON.parse(readFileSync(path, "utf8"));
-		const out: File = { v: 1, models: {} };
-		if (j?.v !== 1 || typeof j.models !== "object" || !j.models) return out;
+		const out: StatsFile = { v: 1, models: {} };
+		if (j?.v !== 1 || typeof j.models !== "object" || !j.models || Array.isArray(j.models)) {
+			return { file: attachMeta(out, emptyMeta()), meta: emptyMeta(), valid: false, exists: true, mtimeMs: st.mtimeMs, mtimeNs, size: st.size };
+		}
 		for (const [k, e] of Object.entries<Any>(j.models)) {
 			const bins: Entry["bins"] = {};
-			for (const [b, c] of Object.entries<Any>(e?.bins ?? {})) if (Number(b) < GAP_EDGES.length - 1 && GAP_EDGES[Number(b)] !== undefined && Array.isArray(c) && fin(c[0]) && fin(c[1])) bins[b] = [c[0], c[1]];
-			out.models[k] = { bins, n: fin(e?.n) ? e.n : 0, ...(fin(e?.call?.ms) && e.call.ms > 0 && fin(e?.call?.tokens) && e.call.tokens > 0 ? { call: { ms: e.call.ms, tokens: e.call.tokens } } : {}), ...(e?.cls === "explicit" || e?.cls === "automatic" ? { cls: e.cls } : {}) };
+			for (const [b, c] of Object.entries<Any>(e?.bins ?? {})) {
+				if (Number(b) < GAP_EDGES.length - 1 && GAP_EDGES[Number(b)] !== undefined && Array.isArray(c) && fin(c[0]) && fin(c[1])) bins[b] = [c[0], c[1]];
+			}
+			out.models[k] = {
+				bins,
+				n: fin(e?.n) ? e.n : 0,
+				...(fin(e?.call?.ms) && e.call.ms > 0 && fin(e?.call?.tokens) && e.call.tokens > 0 ? { call: { ms: e.call.ms, tokens: e.call.tokens } } : {}),
+				...(e?.cls === "explicit" || e?.cls === "automatic" ? { cls: e.cls } : {}),
+			};
 		}
-		return out;
+		const meta = parseMeta(j.meta);
+		let wal: WalState | undefined;
+		if (j.wal && typeof j.wal === "object" && j.wal.offsets && typeof j.wal.offsets === "object") {
+			const offsets: Record<string, number> = {};
+			for (const [s, off] of Object.entries<Any>(j.wal.offsets)) if (fin(off)) offsets[s] = off;
+			wal = { offsets };
+		}
+		return { file: attachMeta(out, meta, wal), meta, wal, valid: true, exists: true, mtimeMs: st.mtimeMs, mtimeNs, size: st.size };
 	} catch {
-		return { v: 1, models: {} };
+		return { file: attachMeta({ v: 1, models: {} }, emptyMeta()), meta: emptyMeta(), valid: false, exists: true, mtimeMs: st.mtimeMs, mtimeNs, size: st.size };
 	}
+}
+
+function applyEvent(f: StatsFile, meta: StatsMeta, ev: WalEvent): boolean {
+	if (!ev || ev.v !== 2 || !fin(ev.ts)) return false;
+	let dirty = false;
+	if ((ev.mode === "tui" || ev.mode === "non-tui") && fin(ev.n) && ev.n >= 1) {
+		const arr = meta.sessionLen[ev.mode];
+		arr.push(Math.round(ev.n));
+		if (arr.length > SESSION_LEN_CAP) arr.splice(0, arr.length - SESSION_LEN_CAP);
+		dirty = true;
+	}
+	const key = ev.k;
+	if (!key) return dirty;
+	const hasModelPayload = ev.ex === 1 || (fin(ev.tot) && ev.tot >= 2048) || (ev.b !== undefined && ev.b >= 0) || ev.call !== undefined || ev.sk !== undefined;
+	if (!hasModelPayload) return dirty;
+	const e = (f.models[key] ??= { bins: {}, n: 0 });
+	if (Array.isArray(ev.call) && fin(ev.call[0]) && ev.call[0] > 0 && fin(ev.call[1]) && ev.call[1] > 0) {
+		const [ms, tokens] = ev.call;
+		e.call = e.call ? { ms: 0.9 * e.call.ms + 0.1 * ms, tokens: 0.9 * e.call.tokens + 0.1 * tokens } : { ms, tokens };
+		const rate = ms / Math.max(tokens / 1000, 1);
+		const prev = meta.callRate[key];
+		if (!prev) meta.callRate[key] = { mu: rate, mad: Math.max(20, rate * 0.25), n: 1, lastTs: ev.ts };
+		else {
+			const alpha = 0.15;
+			const mu = (1 - alpha) * prev.mu + alpha * rate;
+			const mad = (1 - alpha) * prev.mad + alpha * Math.abs(rate - prev.mu);
+			meta.callRate[key] = { mu: +mu.toFixed(2), mad: +mad.toFixed(2), n: prev.n + 1, lastTs: Math.max(prev.lastTs, ev.ts) };
+		}
+		dirty = true;
+	}
+	if (ev.ex === 1 && e.cls !== "explicit") (e.cls = "explicit"), (dirty = true);
+	else if (!e.cls && fin(ev.tot) && ev.tot >= 2048) (e.cls = "automatic"), (dirty = true);
+	if (ev.sk === 0 || ev.sk === 1) {
+		const prev = meta.sysKill[key];
+		const wDecay = prev && ev.ts > prev.lastTs ? 2 ** (-(ev.ts - prev.lastTs) / WALL_HALF_LIFE_MS) : 1;
+		const hit = (prev ? prev.hit * wDecay : 0) + ev.sk;
+		const total = (prev ? prev.total * wDecay : 0) + 1;
+		meta.sysKill[key] = { hit: +hit.toFixed(3), total: +total.toFixed(3), lastTs: Math.max(prev?.lastTs ?? 0, ev.ts) };
+		dirty = true;
+	}
+	if (typeof ev.b === "number" && ev.b >= 0 && ev.b < GAP_EDGES.length - 1 && (ev.a === 0 || ev.a === 1)) {
+		const b = ev.b, bs = String(b), alive = ev.a === 1;
+		const bmMap = (meta.binMeta[key] ??= {});
+		const bm = (bmMap[bs] ??= { lastTs: 0, n: 0, eDown: 1, eUp: 1 });
+		let [a, d] = e.bins[bs] ?? [0, 0];
+		const wDecay = bm.lastTs > 0 && ev.ts > bm.lastTs ? 2 ** (-(ev.ts - bm.lastTs) / WALL_HALF_LIFE_MS) : 1;
+		const obsDecay = 2 ** (-1 / HALF_LIFE);
+		// 2-Float Betting e-CUSUM: only bet once the bin has an established baseline (n >= 5)
+		if (bm.n >= ECUSUM_MIN_N) {
+			const tot = a + d;
+			const p0 = clamp(tot > 0 ? a / tot : 0.5, 0.15, 0.85);
+			const qDown = Math.max(0.05, p0 - 0.25);
+			const qUp = Math.min(0.95, p0 + 0.25);
+			const lrDown = alive ? qDown / p0 : (1 - qDown) / (1 - p0);
+			const lrUp = alive ? qUp / p0 : (1 - qUp) / (1 - p0);
+			bm.eDown = Math.max(1, Math.min(1e6, +(bm.eDown * lrDown).toFixed(4)));
+			bm.eUp = Math.max(1, Math.min(1e6, +(bm.eUp * lrUp).toFixed(4)));
+			if (bm.eDown >= ECUSUM_THETA) {
+				// TTL shortened: one-sided soft reset of this bin and all longer-gap bins (j >= b)
+				for (const [jb, jc] of Object.entries(e.bins)) {
+					if (Number(jb) >= b) {
+						e.bins[jb] = [+(jc[0] * ECUSUM_SOFT_RESET).toFixed(3), +(jc[1] * ECUSUM_SOFT_RESET).toFixed(3)];
+						if (bmMap[jb]) (bmMap[jb].eDown = 1), (bmMap[jb].eUp = 1);
+					}
+				}
+				[a, d] = e.bins[bs] ?? [0, 0];
+			} else if (bm.eUp >= ECUSUM_THETA) {
+				// TTL lengthened: one-sided soft reset of this bin and all shorter-gap bins (j <= b)
+				for (const [jb, jc] of Object.entries(e.bins)) {
+					if (Number(jb) <= b) {
+						e.bins[jb] = [+(jc[0] * ECUSUM_SOFT_RESET).toFixed(3), +(jc[1] * ECUSUM_SOFT_RESET).toFixed(3)];
+						if (bmMap[jb]) (bmMap[jb].eDown = 1), (bmMap[jb].eUp = 1);
+					}
+				}
+				[a, d] = e.bins[bs] ?? [0, 0];
+			}
+		}
+		const decay = wDecay * obsDecay;
+		e.bins[bs] = [+(a * decay + (alive ? 1 : 0)).toFixed(3), +(d * decay + (alive ? 0 : 1)).toFixed(3)];
+		e.n++;
+		bm.n++;
+		bm.lastTs = Math.max(bm.lastTs, ev.ts);
+		dirty = true;
+	}
+	if (dirty) {
+		for (const [k, x] of Object.entries(f.models)) {
+			if (k !== key && !(x.n > 0) && x.cls !== "explicit" && !x.call && !meta.sysKill[k]) delete f.models[k];
+		}
+	}
+	return dirty;
+}
+
+interface ShardScan {
+	shards: { name: string; full: string; pid: number; size: number; mtimeMs: number }[];
+	events: WalEvent[];
+	nextOffsets: Record<string, number>;
+	totalWalBytes: number;
+	walDirMtimeMs: number;
+}
+
+function scanWal(path: string, wal: WalState | undefined, legacyCutoffTs: number, legacySnapMtimeNs = 0n): ShardScan {
+	const dir = walDirFor(path);
+	const out: ShardScan = { shards: [], events: [], nextOffsets: { ...(wal?.offsets ?? {}) }, totalWalBytes: 0, walDirMtimeMs: 0 };
+	let names: string[];
+	try {
+		out.walDirMtimeMs = statSync(dir).mtimeMs;
+		names = readdirSync(dir);
+	} catch { return out; }
+	const rows: { ev: WalEvent; shard: string; idx: number }[] = [];
+	for (const name of names) {
+		const m = SHARD_RE.exec(name);
+		if (!m) continue;
+		const full = join(dir, name);
+		let st: ReturnType<typeof statSync>;
+		let shardMtimeNs = 0n;
+		try {
+			st = statSync(full);
+			shardMtimeNs = statSync(full, { bigint: true }).mtimeNs;
+		} catch { continue; }
+		out.totalWalBytes += st.size;
+		out.shards.push({ name, full, pid: Number(m[1]), size: st.size, mtimeMs: st.mtimeMs });
+		// When a non-WAL snapshot exists on disk, any shard not modified after it has no newer events.
+		if (!wal && legacySnapMtimeNs > 0n && shardMtimeNs <= legacySnapMtimeNs) {
+			out.nextOffsets[name] = st.size;
+			continue;
+		}
+		const startOff = wal ? (wal.offsets[name] ?? 0) : 0;
+		if (st.size <= startOff) {
+			out.nextOffsets[name] = Math.min(startOff, st.size);
+			continue;
+		}
+		let buf: Buffer;
+		try { buf = readFileSync(full); } catch { continue; }
+		const slice = buf.subarray(startOff);
+		const lastNl = slice.lastIndexOf(0x0a);
+		if (lastNl < 0) continue; // partial line only: wait for newline
+		const completeEnd = startOff + lastNl + 1;
+		out.nextOffsets[name] = completeEnd;
+		const text = slice.subarray(0, lastNl).toString("utf8");
+		let idx = 0;
+		for (const line of text.split("\n")) {
+			idx++;
+			if (!line) continue;
+			try {
+				const ev = JSON.parse(line) as WalEvent;
+				if (!wal && legacyCutoffTs > 0 && ev.ts <= legacyCutoffTs) continue;
+				rows.push({ ev, shard: name, idx });
+			} catch { /* skip torn/corrupt line */ }
+		}
+	}
+	rows.sort((a, b) => a.ev.ts - b.ev.ts || (a.shard < b.shard ? -1 : a.shard > b.shard ? 1 : a.idx - b.idx));
+	out.events = rows.map((r) => r.ev);
+	return out;
+}
+
+interface CacheEntry { at: number; snapMtime: number; snapSize: number; walDirMtime: number; walBytes: number; file: StatsFile }
+const statsCache = new Map<string, CacheEntry>();
+
+function walFingerprint(path: string): { dirMtime: number; bytes: number } {
+	const dir = walDirFor(path);
+	try {
+		const dirMtime = statSync(dir).mtimeMs;
+		let bytes = 0;
+		for (const name of readdirSync(dir)) {
+			if (!SHARD_RE.test(name)) continue;
+			try { bytes += statSync(join(dir, name)).size; } catch {}
+		}
+		return { dirMtime, bytes };
+	} catch { return { dirMtime: 0, bytes: 0 }; }
+}
+
+/** The persisted stats (snapshot + lock-free WAL shards merged in memory); a missing, unreadable or malformed file is ignored (empty). */
+export function loadStats(path = statsPath()): StatsFile {
+	const now = Date.now();
+	let snapMtime = 0, snapSize = 0;
+	try { const st = statSync(path); snapMtime = st.mtimeMs; snapSize = st.size; } catch {}
+	const wf = walFingerprint(path);
+	const cached = statsCache.get(path);
+	if (cached && Math.abs(now - cached.at) < CACHE_TTL_MS && cached.snapMtime === snapMtime && cached.snapSize === snapSize && cached.walDirMtime === wf.dirMtime && cached.walBytes === wf.bytes) {
+		return cached.file;
+	}
+	const snap = parseSnapshot(path);
+	// If snapshot file exists on disk but is corrupt/malformed, ignore stale WAL and return empty cleanly.
+	if (snap.exists && !snap.valid) {
+		statsCache.set(path, { at: now, snapMtime, snapSize, walDirMtime: wf.dirMtime, walBytes: wf.bytes, file: snap.file });
+		return snap.file;
+	}
+	const legacyCutoff = snap.valid && !snap.wal ? Math.ceil(snap.mtimeMs) : 0;
+	const scan = scanWal(path, snap.wal, legacyCutoff, snap.valid && !snap.wal ? snap.mtimeNs : 0n);
+	for (const ev of scan.events) applyEvent(snap.file, snap.meta, ev);
+	attachMeta(snap.file, snap.meta, { offsets: scan.nextOffsets });
+	statsCache.set(path, { at: now, snapMtime, snapSize, walDirMtime: wf.dirMtime, walBytes: wf.bytes, file: snap.file });
+	return snap.file;
 }
 
 /** Was the cache alive after the gap? `expect` = prefix tokens this request re-sent unchanged (the previous prompt, or the untouched prefix
@@ -91,6 +387,20 @@ export function sample(expect: number, cacheRead: number, total = Infinity, edit
 const STALE_TMP_MS = 300_000;
 const cleanedPaths = new Set<string>();
 
+function renameAtomic(tmp: string, path: string): void {
+	for (let attempt = 0; attempt < 4; attempt++) {
+		try { renameSync(tmp, path); return; } catch (err: Any) {
+			const code = err?.code;
+			if ((code === "EPERM" || code === "EBUSY") && attempt < 3) {
+				const until = Date.now() + 8 * (attempt + 1);
+				while (Date.now() < until) { /* short sync backoff on Windows NTFS contention */ }
+				continue;
+			}
+			throw err;
+		}
+	}
+}
+
 /** Atomic JSON write via temp file + rename, removing the temp file on failure and sweeping stale `*.tmp` siblings once per path. */
 export function writeJsonAtomic(path: string, value: unknown): void {
 	const dir = dirname(path), base = basename(path);
@@ -98,7 +408,7 @@ export function writeJsonAtomic(path: string, value: unknown): void {
 	try {
 		mkdirSync(dir, { recursive: true });
 		writeFileSync(tmp, JSON.stringify(value));
-		renameSync(tmp, path);
+		renameAtomic(tmp, path);
 	} catch {
 		try { unlinkSync(tmp); } catch {}
 		return;
@@ -116,32 +426,186 @@ export function writeJsonAtomic(path: string, value: unknown): void {
 	}
 }
 
-/** Fold one response into the stats (re-read, update, atomic write: concurrent sessions share the file). Returns the model's entry. */
-export function record(key: string, u: { explicit: boolean; total: number; gapS?: number; alive?: boolean | null; call?: { ms: number; tokens: number } }, path = statsPath()): Entry {
-	const f = loadStats(path);
-	const e = (f.models[key] ??= { bins: {}, n: 0 });
-	let dirty = false;
-	if (u.call && fin(u.call.ms) && u.call.ms > 0 && fin(u.call.tokens) && u.call.tokens > 0) {
-		e.call = e.call ? { ms: 0.9 * e.call.ms + 0.1 * u.call.ms, tokens: 0.9 * e.call.tokens + 0.1 * u.call.tokens } : u.call;
-		dirty = true;
+function isProcessDead(pid: number, mtimeMs: number, now: number): boolean {
+	if (pid === process.pid) return false;
+	if (process.platform === "win32") return now - mtimeMs > WIN_DEAD_SHARD_MS;
+	try { process.kill(pid, 0); return false; } catch (err: Any) { return err?.code === "ESRCH"; }
+}
+
+function acquireLease(lockPath: string): boolean {
+	const tryCreate = (): boolean => {
+		try {
+			const fd = openSync(lockPath, "wx");
+			try { writeFileSync(fd, `${process.pid}:${Date.now()}\n`); } finally { closeSync(fd); }
+			return true;
+		} catch { return false; }
+	};
+	if (tryCreate()) return true;
+	try {
+		const st = statSync(lockPath);
+		if (Date.now() - st.mtimeMs > LEASE_MS) {
+			try { unlinkSync(lockPath); } catch {}
+			return tryCreate();
+		}
+	} catch {}
+	return false;
+}
+
+function serializeSnapshot(f: StatsFile, meta: StatsMeta, offsets: Record<string, number>): Record<string, unknown> {
+	const hasMeta = Object.keys(meta.binMeta).length > 0 || Object.keys(meta.sysKill).length > 0 || Object.keys(meta.callRate).length > 0 || meta.sessionLen.tui.length > 0 || meta.sessionLen["non-tui"].length > 0;
+	const hasWal = Object.keys(offsets).length > 0;
+	return { v: 1, models: f.models, ...(hasMeta ? { meta } : {}), ...(hasWal ? { wal: { offsets } } : {}) };
+}
+
+/** Merge WAL shards into the JSON snapshot under a 10s atomic lease and garbage-collect dead shards. */
+export function compactWal(path = statsPath(), seedOffsets?: Record<string, number>): boolean {
+	const dir = walDirFor(path);
+	try { mkdirSync(dir, { recursive: true }); } catch { return false; }
+	const lockPath = join(dir, "compact.lock");
+	if (!acquireLease(lockPath)) return false;
+	try {
+		const snap = parseSnapshot(path);
+		const baseWal: WalState | undefined = snap.valid && snap.wal ? snap.wal : seedOffsets ? { offsets: seedOffsets } : undefined;
+		const legacyCutoff = !baseWal && snap.exists ? Math.ceil(snap.mtimeMs) : 0;
+		const legacyNs = !baseWal && snap.exists ? snap.mtimeNs : 0n;
+		const scan = scanWal(path, baseWal, legacyCutoff, legacyNs);
+		for (const ev of scan.events) applyEvent(snap.file, snap.meta, ev);
+		const now = Date.now();
+		const offsets: Record<string, number> = { ...scan.nextOffsets };
+		// Persist snapshot BEFORE unlinking dead shards so a crash never loses absorbed events
+		writeJsonAtomic(path, serializeSnapshot(snap.file, snap.meta, offsets));
+		for (const s of scan.shards) {
+			if (s.name === SHARD_NAME) continue;
+			if (!isProcessDead(s.pid, s.mtimeMs, now)) continue;
+			// Only remove once every byte of the dead shard has been absorbed
+			let curSize = s.size;
+			try { curSize = statSync(s.full).size; } catch { continue; }
+			if ((offsets[s.name] ?? 0) >= curSize) {
+				try { unlinkSync(s.full); delete offsets[s.name]; } catch {}
+			}
+		}
+		statsCache.delete(path);
+		return true;
+	} finally {
+		try { unlinkSync(lockPath); } catch {}
 	}
-	if (u.explicit && e.cls !== "explicit") (e.cls = "explicit"), (dirty = true); // sticky: a write premium once reported stays
-	else if (!e.cls && u.total >= 2048) (e.cls = "automatic"), (dirty = true);
+}
+
+const nextEventTs = (minTs = 0): number => Math.max(Date.now(), minTs);
+
+function appendWalEvent(path: string, ev: WalEvent): number {
+	const dir = walDirFor(path);
+	const shard = join(dir, SHARD_NAME);
+	let before = 0;
+	try {
+		mkdirSync(dir, { recursive: true });
+		try { before = statSync(shard).size; } catch {}
+		appendFileSync(shard, `${JSON.stringify(ev)}\n`, { flag: "a" });
+	} catch { /* ignore unreadable dir; callers fall back gracefully */ }
+	statsCache.delete(path);
+	return before;
+}
+
+function maybeCompact(path: string, forceCreate: boolean, seedOffsets?: Record<string, number>): void {
+	if (forceCreate) { compactWal(path, seedOffsets); return; }
+	const dir = walDirFor(path);
+	try {
+		let shards = 0, bytes = 0;
+		for (const name of readdirSync(dir)) {
+			if (!SHARD_RE.test(name)) continue;
+			shards++;
+			try { bytes += statSync(join(dir, name)).size; } catch {}
+		}
+		if (shards > WAL_COMPACT_SHARDS || bytes > WAL_COMPACT_BYTES) compactWal(path);
+	} catch {}
+}
+
+const walEventCounter = new Map<string, number>();
+
+/** Fold one response into the stats via lock-free per-process WAL shard + periodic leased compaction. Returns the model's entry. */
+export function record(
+	key: string,
+	u: { explicit: boolean; total: number; gapS?: number; alive?: boolean | null; call?: { ms: number; tokens: number }; sysKill?: boolean; sessionLen?: { mode: "tui" | "non-tui"; reqs: number } },
+	path = statsPath(),
+): Entry {
+	const snap = parseSnapshot(path);
+	const needBootstrap = !snap.valid || !snap.wal;
 	const b = u.gapS !== undefined && typeof u.alive === "boolean" ? binOf(u.gapS) : -1;
-	if (b >= 0) {
-		const decay = 2 ** (-1 / HALF_LIFE);
-		const [a, d] = e.bins[b] ?? [0, 0];
-		e.bins[b] = [+(a * decay + (u.alive ? 1 : 0)).toFixed(3), +(d * decay + (u.alive ? 0 : 1)).toFixed(3)];
-		e.n++;
-		dirty = true;
+	const hasCall = !!(u.call && fin(u.call.ms) && u.call.ms > 0 && fin(u.call.tokens) && u.call.tokens > 0);
+	const hasSysKill = typeof u.sysKill === "boolean";
+	const hasSess = !!(u.sessionLen && fin(u.sessionLen.reqs) && u.sessionLen.reqs >= 1);
+	const willDirty = hasCall || u.explicit || u.total >= 2048 || b >= 0 || hasSysKill || hasSess;
+	if (willDirty) {
+		const ev: WalEvent = {
+			v: 2,
+			ts: nextEventTs(),
+			k: key,
+			...(u.explicit ? { ex: 1 as const } : {}),
+			...(u.total >= 2048 ? { tot: Math.round(u.total) } : {}),
+			...(b >= 0 ? { b, a: (u.alive ? 1 : 0) as 0 | 1 } : {}),
+			...(hasSysKill ? { sk: (u.sysKill ? 1 : 0) as 0 | 1 } : {}),
+			...(hasCall ? { call: [Math.round(u.call!.ms), Math.round(u.call!.tokens)] as [number, number] } : {}),
+			...(hasSess ? { mode: u.sessionLen!.mode, n: Math.round(u.sessionLen!.reqs) } : {}),
+		};
+		const before = appendWalEvent(path, ev);
+		const cnt = (walEventCounter.get(path) ?? 0) + 1;
+		walEventCounter.set(path, cnt);
+		const seed = needBootstrap && snap.exists ? { [SHARD_NAME]: before } : undefined;
+		maybeCompact(path, needBootstrap || cnt >= WAL_COMPACT_EVENTS, seed);
+		if (cnt >= WAL_COMPACT_EVENTS) walEventCounter.set(path, 0);
 	}
-	if (dirty) {
-		// entries of other models with no survival sample (n = 0: only a class, from a model tried once) are dropped, except an explicit
-		// class or measured call time: another live process may rely on them; the model being recorded keeps its own, so its class survives a restart while it is in use
-		for (const [k, x] of Object.entries(f.models)) if (k !== key && !(x.n > 0) && x.cls !== "explicit" && !x.call) delete f.models[k];
-		writeJsonAtomic(path, f);
+	const f = loadStats(path);
+	return f.models[key] ?? { bins: {}, n: 0 };
+}
+
+/** Record a single mid-session msg:system prefix-kill observation (killed = cr === 0). */
+export function recordSysKill(key: string, killed: boolean, path = statsPath()): void {
+	if (!key) return;
+	record(key, { explicit: false, total: 0, sysKill: killed }, path);
+}
+
+/** Record a session's completed request count (by UI mode) for finite-horizon hazard rate h estimation. */
+export function recordSessionLen(mode: "tui" | "non-tui", reqs: number, path = statsPath()): void {
+	if (!fin(reqs) || reqs < 1) return;
+	const snap = parseSnapshot(path);
+	const before = appendWalEvent(path, { v: 2, ts: nextEventTs(), k: "", mode, n: Math.round(reqs) });
+	const needBootstrap = !snap.valid || !snap.wal;
+	maybeCompact(path, needBootstrap, needBootstrap && snap.exists ? { [SHARD_NAME]: before } : undefined);
+}
+
+/** Empirical P(msg:system prefix-0 change kills cache) with Beta(8, 1) prior for automatic caches and raw count n. */
+export function sysKillRate(f: StatsFile | undefined, key: string, cls?: CacheClass): { rate: number; n: number } {
+	const st = statsMetaOf(f).sysKill[key];
+	const now = Date.now();
+	const wDecay = st && now > st.lastTs ? 2 ** (-(now - st.lastTs) / WALL_HALF_LIFE_MS) : 1;
+	const hit = (st?.hit ?? 0) * wDecay, total = (st?.total ?? 0) * wDecay;
+	const priorA = cls === "automatic" ? 8 : 0, priorB = cls === "automatic" ? 1 : 0;
+	const denom = total + priorA + priorB;
+	return { rate: denom > 0 ? (hit + priorA) / denom : 0, n: total };
+}
+
+/** Dual-EWMA Q90 summary latency estimate (ms) for a prefix of `prefixTokens` tokens. */
+export function callLatencyQ90(f: StatsFile | undefined, key: string, prefixTokens: number): number | undefined {
+	const st = statsMetaOf(f).callRate[key];
+	if (st && st.n >= 1) {
+		const perK = st.mu + 1.65 * st.mad;
+		return Math.max(8_000, Math.round(perK * Math.max(prefixTokens / 1000, 1)));
 	}
-	return e;
+	const legacy = f?.models[key]?.call;
+	if (legacy && legacy.tokens > 0) {
+		return Math.max(8_000, Math.round((legacy.ms / legacy.tokens) * prefixTokens * 1.4));
+	}
+	return undefined;
+}
+
+/** Finite-horizon session termination hazard rate h = min(0.05, 1 / medianSessionLen(mode)), cold-started from mode prior. */
+export function hazardRate(f: StatsFile | undefined, mode: "tui" | "non-tui"): number {
+	const arr = statsMetaOf(f).sessionLen[mode];
+	if (!arr || arr.length < 5) return HAZARD_PRIOR[mode];
+	const sorted = [...arr].sort((a, b) => a - b);
+	const mid = sorted.length >> 1;
+	const med = sorted.length % 2 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+	return Math.min(HAZARD_MAX, 1 / Math.max(med, 1));
 }
 
 /** Monotone (non-increasing in the gap) survival per observed bin: (alive + m x prior) / (n + m), pooled adjacent violators. */
@@ -166,7 +630,6 @@ export function curve(e: Entry | undefined, priorS: number): { bin: number; p: n
  *  between the nearest observed bins below and above (an alive read at 365 s makes every shorter gap warm; a miss makes longer ones dead). */
 export function pWarm(e: Entry | undefined, gapS: number, priorS: number): { p: number; src: "prior" | "learned" } {
 	const prior = gapS <= priorS ? 1 : 0;
-	// beyond the last edge: no bin, the declared TTL decides (clamped by the newest bin below, as for an unobserved bin)
 	const c = curve(e, priorS), b = gapS >= GAP_EDGES[GAP_EDGES.length - 1] ? GAP_EDGES.length - 1 : binOf(gapS);
 	const at = c.find((x) => x.bin === b);
 	if (at) return { p: at.p, src: "learned" };
