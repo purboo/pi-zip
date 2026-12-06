@@ -167,7 +167,7 @@ interface Leaf {
 const BANNER_ENTITY_RE = /(?:\/[A-Za-z0-9_.-]+){2,}|^\s*at\s+\S+|\b(?:function|class|def|struct|error|exception|traceback)\b/i;
 
 /**
- * Step 1 (M4): Unwrap a single-line JSON payload preceded by up to 5 short wrapper banner lines (e.g. script runner headers),
+ * Step 1 (M4): Unwrap a single-line JSON payload preceded by up to 9 short wrapper/blank banner lines (e.g. script runner headers),
  * zero tool-name hardcoding. Returns null when text is already multi-line formatted or not a JSON envelope.
  */
 export function unwrapEnvelope(text: string): { json: string; unwrapped: boolean } | null {
@@ -179,17 +179,36 @@ export function unwrapEnvelope(text: string): { json: string; unwrapped: boolean
 		return { json: t, unwrapped: false };
 	}
 	const lines = text.split("\n");
-	const maxScan = Math.min(6, lines.length);
+	const maxScan = Math.min(10, lines.length);
 	for (let i = 1; i < maxScan; i++) {
 		const cand = lines[i].trim();
 		if (cand.length < 500 || !/^[[{]/.test(cand)) continue;
 		const headOk = lines.slice(0, i).every((l) => l.length < 160 && !BANNER_ENTITY_RE.test(l));
 		if (!headOk) continue;
-		// Accept trailing single-line JSON (optional trailing blank/footer lines < 160 chars)
 		const tail = lines.slice(i + 1).filter((l) => l.trim());
 		if (tail.length <= 2 && tail.every((l) => l.length < 160)) return { json: cand, unwrapped: true };
 	}
 	return null;
+}
+
+/** Pure-structural fallback for a truncated single-line JSON blob (e.g. >= 1000 chars clipped mid-stream by a runner):
+ *  extracts top-level/key-value pairs with unescaped newlines so placeholders stay readable instead of raw escaped JSON. */
+function truncatedJsonFields(raw: string, keep: number): string[] | null {
+	if (raw.length < 1000 || !/^[[{]/.test(raw)) return null;
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const kvRe = /"([A-Za-z0-9_.-]{1,40})"\s*:\s*(?:"((?:[^"\\]|\\.){1,400})"|(-?\d+(?:\.\d+)?|true|false|null))/g;
+	let m: RegExpExecArray | null;
+	while ((m = kvRe.exec(raw)) !== null && out.length < keep * 3) {
+		const k = m[1];
+		const vRaw = m[2] !== undefined ? m[2].replace(/\\n/g, " ↵ ").replace(/\\t/g, " ").replace(/\\"/g, '"') : m[3];
+		if (!vRaw || vRaw === "null" || vRaw === "false" || vRaw === "0") continue;
+		if (seen.has(k)) continue;
+		seen.add(k);
+		const shown = m[2] !== undefined ? JSON.stringify(clip(vRaw, JSON_VAL)) : vRaw;
+		out.push(`.${k}: ${shown}`);
+	}
+	return out.length >= 2 ? out.slice(0, keep) : null;
 }
 
 /** Normalized Shannon entropy H_val in [0, 1] over up to first 200 chars of a string value. */
@@ -221,7 +240,7 @@ export function jsonKeyFields(text: string, keep = 8, byPriority = false): strin
 	try {
 		doc = JSON.parse(env.json);
 	} catch {
-		return null;
+		return truncatedJsonFields(env.json, keep);
 	}
 	if (!doc || typeof doc !== "object") return null;
 	const leaves: Leaf[] = [];
