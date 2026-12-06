@@ -1031,7 +1031,7 @@ for (const order of ORDERS) describe(`real Pi: a summary prepared while the user
 		const ctx = r.runner.createContext(), provider = ctx.modelRegistry.complete;
 		const timeout = AbortSignal.timeout, expired = new AbortController();
 		let calls = 0;
-		AbortSignal.timeout = (ms: number) => ms === 240_000 ? expired.signal : timeout(ms);
+		AbortSignal.timeout = (ms: number) => (ms === 120_000 || ms === 45_000 || ms === 240_000) ? expired.signal : timeout(ms);
 		ctx.modelRegistry.complete = async (...args: Any[]) => {
 			if (++calls > 1) return provider(...args);
 			if (outcome === "expired signal") expired.abort();

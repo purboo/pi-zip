@@ -4,12 +4,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { cacheActivity, lastMessageMs, lastPrompt, modelKey, payloadRetention, refused, ttlFor, type ColdInfo } from "./cache.ts";
-import { agentDir, curve, describe, lawPrices, loadStats, pWarm, record, sample, statsPath, writeJsonAtomic, GAP_EDGES, type Entry } from "./learn.ts";
+import { cacheActivity, lastMessageMs, lastPrompt, modelKey, payloadRetention, refused, systemPrefixDrift, ttlFor, type ColdInfo } from "./cache.ts";
+import { agentDir, callLatencyQ90, curve, describe, lawPrices, loadStats, MIN_EXPECT, pWarm, record, recordSessionLen, recordSysKill, sample, statsPath, sysKillRate, writeJsonAtomic, GAP_EDGES, type Entry } from "./learn.ts";
 import { repairPayload } from "./guard.ts";
 import { candidateOf, decideEdits, checkEdits, clock, decideRun, inRunClock, requestBranch, want, decideTurnEnd, grow, headOf, planOpts, readyOf, rentOf, runPlanOf, scaleOf, unusedOf, valvePlanOf, SUMMARY_CUSTOM, type Artifact, type Avail, type Env, type Learned } from "./core.ts";
 import { fmtK, Stats, noticeDesc, noticeText, type NoticeAction, type NoticeData, type ZipControl } from "./notice.ts";
-import { applyPlanToMessages, buildBlocks, countUserTurns, G0, keepRecentTokensFor, piCanCompact, piContextTokens, reserveTokensFor, sizeOf, wireTokensOf, UNIT, type Block, type Cut, type FoldTarget, type PlanOpts, type PlanResult, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
+import { applyPlanToMessages, buildBlocks, compactionRoom, countUserTurns, G0, keepRecentTokensFor, piCanCompact, piContextTokens, reserveTokensFor, sizeOf, wireTokensOf, UNIT, type Block, type Cut, type FoldTarget, type PlanOpts, type PlanResult, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
 import { handleFor, PH_MARK, RECALL_TOOL } from "./placeholder.ts";
 import { branchOutputs, recalledHandlesFromBranch, resolveHandlesInBranch } from "./recall.ts";
 import { cleanupRecall, commandNamesRecall, fileRecallFor, materialize, parseRecallPath, recallRoot, recallRootShown, rewriteCommand, sidDir, type FileRecall } from "./recallfile.ts";
@@ -36,10 +36,23 @@ const CONFLICT_RE = /billion-context|bc-pi|magic-context|smart-compact|hot-compa
 interface Bg {
 	key: string; // firstKeptEntryId of the cut it is written for
 	head: string; // the head of the projection it reads (core.ts headOf)
+	prefixTokens: number; // planned prefix estimate for tolerant >=80% overlap reuse in roomWait
 	aborted: boolean;
 	promise: Promise<Cut | null>;
 	controller: AbortController;
 	estUsd: number; // what the call is billed for its input if it is aborted after the provider took it: the prefix it reads, uncached
+}
+
+const ROOM_WAIT_TIMEOUT_MS = 45_000;
+const BG_TIMEOUT_MS = 120_000;
+const BG_REUSE_OVERLAP = 0.80;
+
+function wireSysHashOf(p: Any): string {
+	if (!p || typeof p !== "object") return "";
+	const sys = p.system ?? p.systemInstruction ?? p.instructions ?? null;
+	const tools = p.tools ?? null;
+	if (sys === null && tools === null) return "";
+	try { return createHash("sha1").update(JSON.stringify({ s: sys, t: tools })).digest("hex"); } catch { return ""; }
 }
 
 /** Resolves with the promise's value, or null as soon as the signal aborts (Esc: Pi cancels the prompt; the call goes on). */
@@ -144,7 +157,11 @@ export class Zip implements ZipControl {
 	private prevTotal = 0; // prompt size (input + cacheRead + cacheWrite) of the newest response, and its model
 	private prevKey = "";
 	private nextEdit: number | null = null; // the next request is the first to carry a new edit: its untouched prefix (real tokens)
-	private pending: { censored: boolean; gapS: number; expect: number; edited: boolean; key: string } | null = null;
+	private pending: { censored: boolean; gapS: number; expect: number; edited: boolean; key: string; sysChanged?: boolean; wireSysHash?: string; startedAt?: number } | null = null;
+	private lastWireSysHash = ""; // same-phase wire system+tools hash from providerRequest()
+	private sessionReqs = 0; // completed assistant requests in this process (for hazard rate h estimation)
+	private turnReqs = 0; // assistant requests inside the current run
+	private reqMsEwma = 4_000; // EWMA of request turnaround ms for Q90 Pre-Room Horizon kLead
 	private rentHead = "";
 	private rent = 0; // R14: accumulated planned savings, persisted at each boundary
 	private justEdited = false; // the newest response answered a request that first carried an edit: the next request gets no warm edit
@@ -465,6 +482,9 @@ export class Zip implements ZipControl {
 		this.cancelDoor(); // the idle door opens only after a run of this session (opening old history never compacts it)
 		this.ranHere = false;
 		this.idleNat = null;
+		this.lastWireSysHash = "";
+		this.sessionReqs = 0;
+		this.turnReqs = 0;
 		const branch = this.branch(ctx);
 		this.version.since = Date.now(); // index.ts then calls refreshFolded, which reads the newest version entry
 		for (let i = branch.length - 1; i >= 0; i--) {
@@ -575,7 +595,11 @@ export class Zip implements ZipControl {
 	shutdown() {
 		this.cancelTimer();
 		this.cancelDoor();
+		const hadRun = this.ranHere;
 		this.ranHere = false; // a door reading its clock now never arms again
+		if (hadRun && this.sessionReqs >= 1) {
+			attempt(() => recordSessionLen(this.liveCtx?.mode === "tui" ? "tui" : "non-tui", this.sessionReqs), undefined);
+		}
 		// a call still running is lost with the process: aborted, recorded as one unused call at the input it is billed for (a restarted
 		// process decides without it, as without any summary in flight); finished summaries are in the session already, or written now
 		this.discardBg("shutdown");
@@ -727,6 +751,7 @@ export class Zip implements ZipControl {
 		this.settleIds = [];
 		this.wireLedgered = false;
 		this.runUserSeen = 0;
+		this.turnReqs = 0;
 		this.logForeign(ctx, "run");
 		if (!this.active()) return;
 		this.detectConflict(ctx);
@@ -1085,26 +1110,68 @@ export class Zip implements ZipControl {
 	 * refuses is neither lost nor missing from the totals. null: the call threw or pi-zip cancelled it (a narrative that failed, timed out or was
 	 * aborted by the provider still yields its fallback summary).
 	 */
-	private async roomWait(c: PlanResult, ctx: Any): Promise<{ cut: Cut; ms: number } | null> {
+	private async roomWait(c: PlanResult, ctx: Any): Promise<{ cut: Cut; ms: number; folds?: FoldTarget[] } | null> {
 		this.cancelTimer(); // the room owns the slot; invalidate queued ordinary replacements before awaiting cancellation
 		const gen = this.timerGen, owns = () => gen === this.timerGen && this.active() && !ctx?.signal?.aborted;
 		const head = headOf(this.branch(ctx)), key = c.firstKeptEntryId, b = this.bg, w0 = performance.now();
-		const running = !!b && !b.aborted && b.key === key && b.head === head;
-		this.ledger({ type: "room_wait", key, running });
-		const got = await this.working(ctx, `${PRODUCT}: finishing a summary (the context is close to the window)`, (async () => {
-			if (!running) {
-				this.discardBg("replaced");
-				if (b) await waitFor(b.promise, ctx?.signal); // keep the slot until the provider acknowledges cancellation; Esc ends only the wait
+		const exact = !!b && !b.aborted && b.key === key && b.head === head;
+		// Tolerant reuse of an in-flight bg summary with >=80% prefix overlap on the same head (never kill a 20s in-flight call for a 1-3 step shift).
+		const bgCutIdx = !exact && b && !b.aborted && b.head === head ? c.blocks.findIndex((bl) => bl.entryId === b.key) : -1;
+		const overlap = bgCutIdx >= 0 && b && b.prefixTokens > 0 && c.prefixTokens > 0
+			? Math.min(b.prefixTokens, c.prefixTokens) / Math.max(b.prefixTokens, c.prefixTokens)
+			: 0;
+		const reusable = !exact && overlap >= BG_REUSE_OVERLAP;
+		const running = exact || reusable;
+		this.ledger({ type: "room_wait", key, running, ...(reusable ? { reusedKey: b!.key, overlap: Math.round(overlap * 100) / 100 } : {}) });
+		const roomTok = compactionRoom(ctx?.model ?? this.model, reserveTokensFor(attempt(() => this.pi.getSettings?.(), undefined), ctx?.model ?? this.model));
+		const tryAdopt = (got: Cut | null): { cut: Cut; ms: number; folds?: FoldTarget[] } | null => {
+			if (!owns() || !got) return null;
+			if (got.firstKeptEntryId === key) return { cut: { ...got, trigger: "valve", prepared: true }, ms: performance.now() - w0 };
+			// Landmine 8: shifted cut reuse — relocate cutIdx, drop folds before the cut, verify guard and < 0.85 * room.
+			const cutIdx = c.blocks.findIndex((bl) => bl.entryId === got.firstKeptEntryId);
+			if (cutIdx < 0) return null;
+			const keptFolds = c.folds.filter((t) => c.blocks.findIndex((bl) => bl.entryId === t.entryId) >= cutIdx);
+			if (checkEdits(c.blocks, c.userTurns, keptFolds, got) !== null) return null;
+			const foldMap = new Map(keptFolds.map((t) => [t.entryId, t]));
+			const afterEst = got.summaryTokens + c.blocks.slice(cutIdx).reduce((n, bl) => n + (foldMap.get(bl.entryId!)?.phTokens ?? bl.tokens), 0);
+			const afterReal = sizeOf(c.scale, afterEst);
+			if (roomTok !== null && afterReal >= 0.85 * roomTok) return null;
+			return { cut: { ...got, trigger: "valve", prepared: true }, ms: performance.now() - w0, folds: keptFolds };
+		};
+		const res = await this.working(ctx, `${PRODUCT}: finishing a summary (the context is close to the window)`, (async () => {
+			if (running && b) {
+				const got = await waitFor(b.promise, ctx?.signal);
+				const adopted = tryAdopt(got);
+				if (adopted) return adopted;
 				if (!owns()) return null;
-				if (!this.startBg(c, ctx, true)) return null;
 			}
-			const call = running ? b : this.bg;
-			return call && !call.aborted && call.head === head && call.key === key ? waitFor(call.promise, ctx?.signal) : null;
+			this.discardBg("replaced");
+			if (b && !running) await waitFor(b.promise, ctx?.signal); // keep the slot until the provider acknowledges cancellation; Esc ends only the wait
+			if (!owns()) return null;
+			if (!this.startBg(c, ctx, true)) return null;
+			const call = this.bg;
+			const got = call && !call.aborted && call.head === head && call.key === key ? await waitFor(call.promise, ctx?.signal) : null;
+			return tryAdopt(got);
 		})());
-		return owns() && got?.firstKeptEntryId === key ? { cut: { ...got, trigger: "valve", prepared: true }, ms: performance.now() - w0 } : null;
-
+		return res;
 	}
 
+	/** Track B (M1): 5-condition cold-boundary free-ride on proven prefix-0 system/tools drift. Never forges pause. */
+	private effectiveSysPWarm(branch: Any[], key: string, basePWarm: number): { pWarm: number; riding: boolean } {
+		if (!key || this.prevTotal < MIN_EXPECT) return { pWarm: basePWarm, riding: false };
+		const drift = systemPrefixDrift(requestBranch(branch));
+		if (!drift.dirty || !drift.prefix0) return { pWarm: basePWarm, riding: false };
+		const stats = loadStats();
+		const cls = this.entKey === key ? this.ent?.cls : stats.models[key]?.cls;
+		if (cls === "automatic") {
+			const { rate } = sysKillRate(stats, key, "automatic");
+			if (rate >= 0.85) return { pWarm: 0, riding: true };
+		} else if (cls === "explicit") {
+			const { rate, n } = sysKillRate(stats, key, "explicit");
+			if (n >= 5 && rate >= 0.90) return { pWarm: basePWarm * (1 - rate), riding: true };
+		}
+		return { pWarm: basePWarm, riding: false };
+	}
 
 	async context(e: Any, ctx: Any): Promise<Any> {
 		if (!this.active()) return void this.requestStart(ctx);
@@ -1121,6 +1188,32 @@ export class Zip implements ZipControl {
 				this.runPlan = null;
 				this.runEdits = false;
 				this.ledger({ type: "error", where: "context/run_plan", error: errText(err) });
+			}
+		} else if (!this.runPlan) {
+			// Landmine 2 (P0): mid-turn prefix-0 system drift may ride <1ms folds ONLY (foldsOnly: true), never ctx.compact() or draft cut projection.
+			try {
+				const branch = this.branch(ctx), m = ctx?.model ?? this.model, key = modelKey(m);
+				const clk = inRunClock(branch, { model: m, ent: this.entKey === key ? this.ent : undefined, tier: this.tier(m) }, Date.now(), { reqMs: this.lastReqMs, modelKey: this.lastModelKey });
+				const sys = this.effectiveSysPWarm(branch, key, clk.pWarm);
+				if (sys.riding && sys.pWarm < 0.5) {
+					const t0 = performance.now();
+					const now = ((ctx.sessionManager.buildSessionProjection() as Any)?.entries ?? []) as Any[];
+					const d = decideEdits({
+						at: "run", justEdited: this.justEdited, pWarm: sys.pWarm, entries: now, ready: [],
+						opts: (cutAt, _foldsOnly, ready) => this.opts(ctx, false, now, sys.pWarm, false, cutAt, true, ready),
+					});
+					if (d.p && d.p.folds.length > 0) {
+						const r = runPlanOf({ p: d.p, cal: d.cal, cold: true, native: null, nat: null, folds: d.p.folds, settleIds: [], ms: performance.now() - t0, now });
+						if (r.drop) this.ledger(r.drop);
+						if (r.folds.length > 0) {
+							this.runEdits = true;
+							this.runPlan = r.plan;
+							this.ledger({ type: "sys_cold_ride", where: "mid_run", folds: r.folds.length, pWarm: Math.round(sys.pWarm * 1000) / 1000, ctxBefore: Math.round(r.plan.ctxBefore), ctxAfter: Math.round(r.plan.ctxAfter) });
+						}
+					}
+				}
+			} catch (err) {
+				this.ledger({ type: "error", where: "context/sys_cold_ride", error: errText(err) });
 			}
 		}
 		if (ctx?.signal?.aborted) return undefined; // Esc (Pi cancelled the prompt): this request never goes out, so nothing is applied or announced
@@ -1143,13 +1236,23 @@ export class Zip implements ZipControl {
 		return out ? { messages: out.messages } : undefined;
 	}
 
-	/** While the user waits for a summary, Pi's working line says what for. */
+	/** While the user waits for a summary, Pi's working line says what for (TUI-only 3s elapsed ticker, unref'd and always cleared). */
 	private async working<T>(ctx: Any, text: string, p: Promise<T>): Promise<T> {
 		const ui = ctx?.mode === "tui" ? ctx?.ui : null;
 		attempt(() => ui?.setWorkingMessage?.(text), undefined);
+		const t0 = Date.now();
+		let ticker: ReturnType<typeof setInterval> | null = null;
+		if (ctx?.mode === "tui" && ui?.setWorkingMessage) {
+			ticker = setInterval(() => {
+				const secs = Math.floor((Date.now() - t0) / 1000);
+				if (secs >= 3) attempt(() => ui.setWorkingMessage(`${PRODUCT}: finishing summary (${secs}s · Esc to cancel)`), undefined);
+			}, 1_000);
+			ticker.unref?.();
+		}
 		try {
 			return await p;
 		} finally {
+			if (ticker) clearInterval(ticker);
 			attempt(() => ui?.setWorkingMessage?.(undefined), undefined);
 		}
 	}
@@ -1162,9 +1265,13 @@ export class Zip implements ZipControl {
 		const nat = this.nativeRun, foreign = this.foreignRun;
 		this.nativeRun = null;
 		this.foreignRun = false;
+		const branch = this.branch(ctx), key = modelKey(ctx?.model ?? this.model);
+		const sys = !nat ? this.effectiveSysPWarm(branch, key, this.pWarm) : { pWarm: this.pWarm, riding: false };
+		const pEff = sys.pWarm, coldEff = this.cold || pEff < 0.5;
+		if (sys.riding) this.ledger({ type: "sys_cold_ride", where: "run", pBefore: Math.round(this.pWarm * 1000) / 1000, pEff: Math.round(pEff * 1000) / 1000 });
 		const d = decideRun({
-			cold: this.cold, justEdited: this.justEdited, nat, foreign, now, ready: this.ready(this.branch(ctx)),
-			opts: (entries, cutAt, foldsOnly, ready) => this.opts(ctx, false, entries, this.pWarm, this.pause, cutAt, foldsOnly, ready),
+			cold: coldEff, justEdited: this.justEdited, nat, foreign, now, ready: this.ready(branch),
+			opts: (entries, cutAt, foldsOnly, ready) => this.opts(ctx, false, entries, pEff, this.pause, cutAt, foldsOnly, ready),
 		});
 		// no warm edit on the request right after an edited one (no back-to-back warm rewrites); the summary the plan wants is still
 		// produced. A summary Pi's compaction already put in the session (nativeSummary skips such a return, so only defensively) is never dropped here: the run plan below carries it
@@ -1305,9 +1412,9 @@ export class Zip implements ZipControl {
 		const controller = new AbortController();
 		const prevSum = p.blocks[0]?.kind === "summary" ? p.blocks[0].tokens : 0;
 		const estUsd = (p.scale.c * Math.max(0, p.prefixTokens - prevSum) * (Number(ctx?.model?.cost?.input) || 0)) / 1e6;
-		const bg: Bg = { key, head, aborted: false, promise: Promise.resolve(null), controller, estUsd };
+		const bg: Bg = { key, head, prefixTokens: p.prefixTokens, aborted: false, promise: Promise.resolve(null), controller, estUsd };
 		const end = () => { if (this.bg === bg) this.bg = null; };
-		bg.promise = buildCut(p, ctx, controller.signal)
+		bg.promise = buildCut(p, ctx, controller.signal, room ? ROOM_WAIT_TIMEOUT_MS : BG_TIMEOUT_MS)
 			.then((c) => {
 				if (bg.aborted || !c) return null;
 				this.completed(c, model, head, key, estUsd, p.scale.c * c.prefixTokens);
@@ -1389,7 +1496,14 @@ export class Zip implements ZipControl {
 		const runPlan = carried?.sent ? carried : null;
 		// A failed response still persists the folds its request actually carried, but makes no new edit.
 		const ents = e.context.contextEntries;
-		const d = decideTurnEnd({ failed, justEdited: this.justEdited, pWarm: pIn, ready: this.ready(branch), entries: ents, runPlan, opts: (cutAt, foldsOnly, ready) => this.opts(ctx, false, ents, pIn, false, cutAt, foldsOnly, ready) });
+		const stats = loadStats(), mKey = modelKey(m);
+		const d = decideTurnEnd({
+			failed, justEdited: this.justEdited, pWarm: pIn, ready: this.ready(branch), entries: ents, runPlan,
+			opts: (cutAt, foldsOnly, ready) => this.opts(ctx, false, ents, pIn, false, cutAt, foldsOnly, ready),
+			q90Ms: (prefTok) => callLatencyQ90(stats, mKey, prefTok),
+			reqMs: this.reqMsEwma,
+			turnReqs: this.turnReqs,
+		});
 		if (runPlan) runPlan.folds = d.runPlan!.folds;
 		if (d.kind === "none") return runPlan ? this.commit(e, ctx, runPlan, o) : undefined;
 		if (d.kind === "b2b") this.ledger({ type: "b2b_skip", where: "turn_end" });
@@ -1410,7 +1524,10 @@ export class Zip implements ZipControl {
 			const waiting = this.roomWait(d.room, ctx), gen = this.timerGen;
 			const got = await waiting;
 			if (gen !== this.timerGen || !this.active()) return undefined; // deactivation also voids edits selected before the wait
-			if (got) [p, cut, waitMs, ready] = [d.room, got.cut, got.ms, false];
+			if (got) {
+				const roomPlan = got.folds ? { ...d.room, folds: got.folds } : d.room;
+				[p, cut, waitMs, ready] = [roomPlan, got.cut, got.ms, false];
+			}
 		}
 		if (cut) this.discardBg("replaced");
 		const plan = p ? { ...valvePlanOf(p, cut, ready, waitMs, performance.now() - t0), ...(ready && away ? { ready: "away" as const } : {}),
@@ -1525,10 +1642,19 @@ export class Zip implements ZipControl {
 		// the request goes to the session's current model: a /model in the middle of a run switches it without a run start, and a
 		// request booked under the run's first model would make every later turn_end see a "model switch" (P(warm) = 0: any edit is free)
 		if (ctx?.model) this.model = ctx.model;
-		const now = Date.now(), key = modelKey(this.model), activity = cacheActivity(requestBranch(this.branch(ctx ?? this.liveCtx))), last = Math.max(this.lastReqMs, activity.ms);
+		const now = Date.now(), key = modelKey(this.model), rb = requestBranch(this.branch(ctx ?? this.liveCtx));
+		const activity = cacheActivity(rb), drift = systemPrefixDrift(rb), last = Math.max(this.lastReqMs, activity.ms);
 		const edited = this.nextEdit !== null;
 		// the free cache signal: this response's cacheRead against what this request re-sent unchanged, after this gap (same model only)
-		this.pending = { censored: activity.censored, gapS: last && (this.lastModelKey || this.prevKey) === key ? (now - last) / 1000 : -1, expect: edited ? this.nextEdit! : this.prevTotal, edited, key };
+		this.pending = {
+			censored: activity.censored || drift.hasSystem,
+			gapS: last && (this.lastModelKey || this.prevKey) === key ? (now - last) / 1000 : -1,
+			expect: edited ? this.nextEdit! : this.prevTotal,
+			edited,
+			key,
+			sysChanged: drift.dirty,
+			startedAt: now,
+		};
 		this.nextEdit = null;
 		this.reqMsBefore = this.lastReqMs;
 		this.lastReqMs = now;
@@ -1537,6 +1663,15 @@ export class Zip implements ZipControl {
 	}
 	providerRequest(e: Any, ctx?: Any): Any {
 		const m = ctx?.model ?? this.model, key = modelKey(m), p: Any = e.payload;
+		// Track A (M1): same-phase wire system+tools SHA-1 check catches invisible extension prompt mutations without cross-phase mismatch.
+		const wireHash = wireSysHashOf(p);
+		if (wireHash && this.pending) {
+			this.pending.wireSysHash = wireHash;
+			if (this.lastWireSysHash && wireHash !== this.lastWireSysHash && this.pending.key === key && this.prevKey === key) {
+				this.pending.censored = true;
+				this.pending.sysChanged = true;
+			}
+		}
 		const seen = payloadRetention(p); // what this very request asked the provider for: it wins over any environment
 		if (seen && key && (seen !== this.retention?.tier || this.retention?.key !== key || this.retention?.src !== "payload")) {
 			this.retention = { key, tier: seen, src: "payload" };
@@ -1603,6 +1738,17 @@ export class Zip implements ZipControl {
 		if (!pend || !u || m.stopReason === "error" || m.stopReason === "aborted") return;
 		const cr = u.cacheRead ?? 0, cw = u.cacheWrite ?? 0, total = (u.input ?? 0) + cr + cw;
 		if (!(total > 0)) return;
+		this.sessionReqs++;
+		this.turnReqs++;
+		if (pend.startedAt) {
+			const dur = Math.max(200, Math.min(120_000, Date.now() - pend.startedAt));
+			this.reqMsEwma = 0.8 * this.reqMsEwma + 0.2 * dur;
+		}
+		if (pend.wireSysHash) this.lastWireSysHash = pend.wireSysHash;
+		if (pend.sysChanged && pend.expect >= MIN_EXPECT) {
+			recordSysKill(pend.key, cr === 0);
+			this.ledger({ type: "sys_kill", key: pend.key, killed: cr === 0, cacheRead: cr, expect: Math.round(pend.expect) });
+		}
 		const known = this.entKey === pend.key ? this.ent?.cls : undefined;
 		const alive = !pend.censored && pend.gapS >= GAP_EDGES[0] ? sample(pend.expect, cr, total, pend.edited, cw > 0 ? "explicit" : known) : null;
 		if (pend.gapS >= GAP_EDGES[0]) this.ledger({ type: "cache_sample", gapS: Math.round(pend.gapS), expect: Math.round(pend.expect), cacheRead: cr, total, edited: pend.edited, censored: pend.censored, alive });

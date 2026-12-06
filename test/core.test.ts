@@ -1,6 +1,7 @@
 // The pure decision core (src/core.ts): view, clock, law, plan and decide as functions of (branch, Λ, now).
 import { describe, expect, test } from "bun:test";
-import { checkEdits, clock, inRunClock, decideRun, decideEdits, want, decideTurnEnd, artifactsOf, grow, headOf, lawOf, planOpts, readyOf, unusedOf, runPlanOf, scaleOf, valvePlanOf, type Env, type Learned } from "../src/core.ts";
+import { checkEdits, clock, inRunClock, decideRun, decideEdits, preRoomHorizon, requestBranch, want, decideTurnEnd, artifactsOf, grow, headOf, lawOf, planOpts, readyOf, unusedOf, runPlanOf, scaleOf, valvePlanOf, type Env, type Learned } from "../src/core.ts";
+import { cacheActivity, systemPrefixDrift } from "../src/cache.ts";
 import { planContext, UNIT, type PlanResult } from "../src/plan.ts";
 import { buildCut } from "../src/summary.ts";
 import { replayGrowth } from "../src/state.ts";
@@ -373,5 +374,43 @@ describe("core: decide", () => {
 		const tight = { ...MODEL, contextWindow: 100_000 };
 		const warmRoom = decideEdits({ at: "run", justEdited: false, pWarm: 1, ready: [], entries, opts: mkOpts(1, tight) });
 		expect(warmRoom.p?.folds.length).toBeGreaterThan(0);
+	});
+
+	test("Gate G2 (M1): mid-session msg:system censors survival, distinguishes prefix-0 sections/tools vs content-only & idempotent writes", () => {
+		const sys0 = msg("s0", "system", T0, { sections: { proj: "v1" }, toolsAdded: [{ name: "t1" }] });
+		const a1 = asst("a1", T0 + 10_000);
+		// 1. Prefix-0 sections mutation after assistant response -> censored + dirty + prefix0; does not advance clock
+		const sysSec = msg("s1", "system", T0 + 50_000, { sections: { proj: "v2" } });
+		const bSec = requestBranch([sys0, a1, msg("u1", "user", T0 + 40_000), sysSec]);
+		expect(cacheActivity(bSec)).toEqual({ ms: T0 + 10_000, censored: true });
+		expect(systemPrefixDrift(bSec)).toEqual({ dirty: true, prefix0: true, hasSystem: true });
+		// 2. Pure content-only inline msg:system -> censored (Track A), NOT dirty/prefix0 (Track B never fires)
+		const sysContent = msg("s2", "system", T0 + 50_000, { content: "inline reminder" });
+		const bContent = requestBranch([sys0, a1, sysContent]);
+		expect(cacheActivity(bContent).censored).toBe(true);
+		expect(systemPrefixDrift(bContent)).toEqual({ dirty: false, prefix0: false, hasSystem: true });
+		// 3. Idempotent no-op sections write (same value "v1") -> censored, NOT dirty
+		const sysNoop = msg("s3", "system", T0 + 50_000, { sections: { proj: "v1" } });
+		expect(systemPrefixDrift(requestBranch([sys0, a1, sysNoop]))).toEqual({ dirty: false, prefix0: false, hasSystem: true });
+		// 4. Subsequent clean assistant response clears both censoring and drift (branch-deterministic across /tree & restart)
+		const a2 = asst("a2", T0 + 60_000);
+		const bClean = requestBranch([sys0, a1, sysSec, a2]);
+		expect(cacheActivity(bClean)).toEqual({ ms: T0 + 60_000, censored: false });
+		expect(systemPrefixDrift(bClean)).toEqual({ dirty: false, prefix0: false, hasSystem: false });
+		// 5. toolsAdded / toolsRemoved triggers dirty + prefix0
+		const sysTool = msg("s4", "system", T0 + 70_000, { toolsAdded: [{ name: "t2" }] });
+		expect(systemPrefixDrift(requestBranch([sys0, a1, sysSec, a2, sysTool]))).toEqual({ dirty: true, prefix0: true, hasSystem: true });
+	});
+
+	test("M8: preRoomHorizon obeys anti-waste floor (0.80R / 0.76R deep turn) and Q90 K_lead clamp [3, 10]", () => {
+		const room = 180_000;
+		// Below 0.80 * room (144K) never triggers even with slow Q90
+		expect(preRoomHorizon({ after: 140_000, room, g: 5_000, q90Ms: 30_000, reqMs: 3_000, turnReqs: 5 })).toBe(false);
+		// Deep turn (>=20 reqs) lowers floor to 0.76 * room (136.8K)
+		expect(preRoomHorizon({ after: 140_000, room, g: 5_000, q90Ms: 30_000, reqMs: 3_000, turnReqs: 25 })).toBe(true);
+		// Above 0.80 * room (150K) with tiny growth and fast Q90 (kLead=4 -> 150K + 4*2.5K = 160K < 180K) waits -> protects unusedUsd
+		expect(preRoomHorizon({ after: 150_000, room, g: 2_500, q90Ms: 8_000, reqMs: 4_000, turnReqs: 2 })).toBe(false);
+		// Slow Q90 (28s / 4s + 2 = 9 steps -> 155K + 9*3K = 182K >= 180K) starts early
+		expect(preRoomHorizon({ after: 155_000, room, g: 3_000, q90Ms: 28_000, reqMs: 4_000, turnReqs: 2 })).toBe(true);
 	});
 });

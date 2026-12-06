@@ -576,7 +576,7 @@ const lowEffort = new Set<string>(); // provider/model keys that need an explici
  * narrative: the call merges it with what the prefix adds into ONE narrative (newer values replace older ones, finished todos go,
  * durable facts stay), so no stale copy of an earlier narrative is carried next to the new one.
  */
-export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number, ownSignal?: AbortSignal, previous: PrevNarrative | null = null): Promise<Narrative> {
+export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number, ownSignal?: AbortSignal, previous: PrevNarrative | null = null, timeoutMs = 120_000): Promise<Narrative> {
 	const t0 = Date.now();
 	const model = ctx.model;
 	if (!model) return { text: null, ok: false, ms: 0, costUsd: 0, error: "no current model" };
@@ -613,7 +613,7 @@ export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number,
 			`Be concrete and keep exact paths, names and numbers. Stay under about ${words} words` +
 			(previous ? ` (a hard limit: the previous narrative and the conversation together say more, so compress: keep what the work still depends on, drop how it got there and whatever is finished)` : "") +
 			`. Do not call tools.`;
-		const signals: AbortSignal[] = [AbortSignal.timeout(240_000)];
+		const signals: AbortSignal[] = [AbortSignal.timeout(timeoutMs)];
 		// a background summary has its own signal (nothing is running, so the run's signal would be stale); a summary the user waits for follows the run's (Esc)
 		const outer = ownSignal ?? ctx.signal;
 		if (outer) signals.push(outer);
@@ -659,7 +659,7 @@ export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number,
 }
 
 /** The cold summary (skeleton + narrative + handle table) for a planned cut. */
-export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal): Promise<Cut> {
+export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, timeoutMs = 120_000): Promise<Cut> {
 	const { foldMin, keepLines } = settings();
 	const t0 = performance.now();
 	const prefix = p.blocks.slice(0, p.cutIdx!);
@@ -701,7 +701,7 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal): P
 	const nb = clamp(p.summaryTokensPlanned - tok4(sk.text), 300, NARRATIVE_MAX);
 	const prevAt = prefix[0]?.kind === "summary" ? Number(prefix[0].msg.timestamp) || 0 : 0;
 	const prevNarr = previousNarrative(prev, prevAt, narrativeWords(nb, true) * PREV_CHARS_PER_WORD);
-	const nar = await narrative(prefix, ctx, nb, signal, prevNarr);
+	const nar = await narrative(prefix, ctx, nb, signal, prevNarr, timeoutMs);
 	let text = sk.text;
 	const how = file ? `read an output's file by its handle (${file.dir}/<handle>.txt)` : `${RECALL_TOOL} an output by its handle`;
 	// a narrative over its budget keeps its head and its tail (the key facts come last), not just its head

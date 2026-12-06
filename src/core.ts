@@ -4,9 +4,9 @@
 import { detectCold, modelKey, resolveTtl, type ColdInfo } from "./cache.ts";
 import { validateEdits } from "./guard.ts";
 import { GAP_EDGES, lawPrices, pWarm, type Entry } from "./learn.ts";
-import { buildBlocks, calibrate, compactionRoom, plan, selectPlan, sizeOf, untouchedEst, UNIT, type Block, type Cut, type FoldTarget, type Law, type PlanOpts, type PlanResult, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
+import { buildBlocks, calibrate, compactionRoom, G0, plan, selectPlan, sizeOf, untouchedEst, UNIT, type Block, type Cut, type FoldTarget, type Law, type PlanOpts, type PlanResult, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
 import type { FileRecall } from "./recallfile.ts";
-import { PRODUCT, type Any } from "./util.ts";
+import { clamp, PRODUCT, type Any } from "./util.ts";
 
 export const SUMMARY_CUSTOM = "pi-zip/summary"; // a summary call pi-zip made in the background: what it produced (or that it was lost) and its cost
 
@@ -80,11 +80,12 @@ export function checkEdits(blocks: Block[], userTurns: number, folds: FoldTarget
 export const clock = (branch: Any[], lam: Pick<Learned, "model" | "ent" | "tier">, nowMs: number, last: { reqMs: number; modelKey: string } = { reqMs: 0, modelKey: "" }): ColdInfo =>
 	detectCold(lam.model, last.reqMs, branch, nowMs, last.modelKey, (g, prior) => pWarm(lam.ent, g, prior), lam.tier);
 
-/** Requests appended after the newest assistant have not reached the cache; usage entries may have refreshed it. */
+/** Requests appended after the newest assistant have not reached the cache; usage entries may have refreshed it, and mid-session system
+ *  messages stay visible so cacheActivity() and systemPrefixDrift() observe prefix-0 changes. */
 export function requestBranch(branch: Any[]): Any[] {
 	let n = branch.length;
 	while (n > 0 && !(branch[n - 1]?.type === "message" && branch[n - 1].message?.role === "assistant")) n--;
-	return branch.filter((e, i) => i < n || e?.type !== "message");
+	return branch.filter((e, i) => i < n || e?.type !== "message" || e.message?.role === "system");
 }
 /** P(warm) inside a run: trailing tool/user messages touch nothing; usage entries can refresh the cache. Never a pause. */
 export const inRunClock = (branch: Any[], lam: Pick<Learned, "model" | "ent" | "tier">, nowMs: number, last: { reqMs: number; modelKey: string }): ColdInfo =>
@@ -240,9 +241,21 @@ export function runPlanOf(x: { p: PlanResult | null; cal: Scale; cold: boolean; 
 	return { plan, folds, ...(drop ? { drop } : {}) };
 }
 
+/** Branch-deterministic Q90 Pre-Room Horizon: true when remaining growth headroom before Pi's compaction room is at most K_lead steps
+ *  and context has cleared the anti-waste floor (0.80 R normally, 0.76 R inside deep turns >= 20 reqs). */
+export function preRoomHorizon(x: { after: number; room: number | null; g: number; q90Ms?: number; reqMs?: number; turnReqs?: number }): boolean {
+	if (x.room === null || !(x.room > 0)) return false;
+	const floorRatio = (x.turnReqs ?? 0) >= 20 ? 0.76 : 0.80;
+	if (x.after < floorRatio * x.room) return false;
+	const l90 = x.q90Ms ?? 12_000;
+	const tReq = Math.max(x.reqMs ?? 4_000, 2_000);
+	const kLead = clamp(Math.ceil(l90 / tReq) + 2, 3, 10);
+	return x.after + kLead * Math.max(x.g, G0) >= x.room;
+}
+
 /** Reconcile carried folds before selection: the planner keeps their exact placeholders and prices the resulting union.
  *  The same selected edit supplies the single post-edit room judgement and the boundary commit. */
-export function decideTurnEnd(x: { failed: boolean; justEdited: boolean; pWarm: number; ready: readonly Avail[]; opts: (cutAt?: string, foldsOnly?: boolean, ready?: readonly string[]) => { o: PlanOpts }; entries: Any[]; runPlan?: RunPlan | null }) {
+export function decideTurnEnd(x: { failed: boolean; justEdited: boolean; pWarm: number; ready: readonly Avail[]; opts: (cutAt?: string, foldsOnly?: boolean, ready?: readonly string[]) => { o: PlanOpts }; entries: Any[]; runPlan?: RunPlan | null; q90Ms?: (prefixTokens: number) => number | undefined; reqMs?: number; turnReqs?: number }) {
 	const blocks = buildBlocks(x.entries), live = new Set(blocks.filter((b) => !b.edited).map((b) => b.entryId));
 	const carried = x.runPlan ? { ...x.runPlan, folds: x.runPlan.folds.filter((t) => live.has(t.entryId) && (!x.runPlan!.applied || x.runPlan!.applied.has(t.entryId))) } : null;
 	if (x.failed) return { kind: "none" as const, runPlan: carried };
@@ -256,7 +269,17 @@ export function decideTurnEnd(x: { failed: boolean; justEdited: boolean; pWarm: 
 	const after = d.p ? d.p.ctxAfterFolds - d.p.scale.c * (d.p.prefixTokens - d.p.summaryTokensPlanned)
 		: before - d.cal.c * (d.o.carriedFolds ?? []).reduce((n, t) => n + t.entryTokens - t.phTokens, 0);
 	const room = roomOf(after, d.o, () => { const r = opts(undefined, false, []); r.o.application = false; r.o.pause = false; return candidateOf(x.entries, () => r, [], "room").r.p; });
-	return { ...d, produce: room ? null : d.produce, room, runPlan: carried };
+	let produce = room ? null : d.produce;
+	// Q90 Pre-Room Horizon: start background summary production before hitting Pi's compaction room (no extra opts() probe unless strictly inside [floor*R, R)).
+	if (!room && !produce && x.q90Ms) {
+		const baseRoom = compactionRoom(d.o.model, d.o.reserve);
+		if (baseRoom !== null && after < baseRoom && preRoomHorizon({ after, room: baseRoom, g: d.o.law?.g ?? G0, q90Ms: x.q90Ms(after), reqMs: x.reqMs, turnReqs: x.turnReqs })) {
+			const pr = plan(x.entries, { ...d.o, application: false, pause: false, ready: [], readySizes: undefined, trace: undefined });
+			const cand = pr?.c ?? null;
+			if (cand && cand.cutIdx !== null && !x.ready.some((a) => a.key === cand.firstKeptEntryId)) produce = cand;
+		}
+	}
+	return { ...d, produce, room, runPlan: carried };
 }
 
 /** The one wait (theory 1.4 R9): when the view after a turn_end's edit (`after`) is still at Pi's compaction room, the plan at the

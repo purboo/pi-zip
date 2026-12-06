@@ -1,4 +1,5 @@
 // Cache temperature (F7): "cold" is a fact about real time, never a guess.
+import { createHash } from "node:crypto";
 import { type Any, PRODUCT, envInt } from "./util.ts";
 
 /** The cache lifetimes a request can ask for (Pi's tiers): the short one, and the 1-hour one (`PI_CACHE_RETENTION=long`, an Anthropic
@@ -98,6 +99,10 @@ export function cacheActivity(branch: Any[]): { ms: number; censored: boolean } 
 				if (!refused(en.message)) last = Math.max(last, pending, t);
 				if (ran(en.message)) (resp = en.message), (censored = false);
 				pending = 0;
+			} else if (en.message.role === "system") {
+				// Mid-session system/tool updates do not refresh the provider cache clock and invalidate survival sampling until the next clean response.
+				if (resp) censored = true;
+				else pending = Math.max(pending, t);
 			} else pending = Math.max(pending, t);
 		} else if (en?.type === "usage") {
 			if (en.kind === "cache_warm" || readPrefix(en, resp)) (last = Math.max(last, tsOf(en))), (censored = false);
@@ -105,6 +110,52 @@ export function cacheActivity(branch: Any[]): { ms: number; censored: boolean } 
 		}
 	}
 	return { ms: Math.max(last, pending), censored }; // trailing messages with no response yet (the run in progress) count, as before
+}
+
+function hashPrefix0(sections: Map<string, string>, tools: Map<string, Any>): string {
+	const sEntries = [...sections.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+	const tEntries = [...tools.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+	return createHash("sha1").update(JSON.stringify({ s: sEntries, t: tEntries })).digest("hex");
+}
+
+/** Detect non-idempotent prefix-0 system/tools mutations (sections, toolsAdded, toolsRemoved) appended after the newest ran assistant response.
+ *  Pure content-only inline system messages set `hasSystem: true` (censored by Track A) but NEVER `prefix0: true` (Track B stays off). */
+export function systemPrefixDrift(branch: Any[]): { dirty: boolean; prefix0: boolean; hasSystem: boolean } {
+	const sections = new Map<string, string>();
+	const tools = new Map<string, Any>();
+	let hashAtResp: string | null = null;
+	let sawResp = false;
+	let hasSystem = false;
+	let sawPrefix0Field = false;
+	for (const en of branch) {
+		if (en?.type !== "message" || !en.message) continue;
+		const m = en.message;
+		if (m.role === "system") {
+			if (m.sections && typeof m.sections === "object") {
+				for (const [k, v] of Object.entries(m.sections)) {
+					if (v === null) sections.delete(k);
+					else sections.set(k, String(v));
+				}
+			}
+			for (const t of m.toolsRemoved ?? []) if (t?.name) tools.delete(String(t.name));
+			for (const t of m.toolsAdded ?? []) if (t?.name) tools.set(String(t.name), t);
+			if (sawResp) {
+				hasSystem = true;
+				if ((m.sections && Object.keys(m.sections).length > 0) || (Array.isArray(m.toolsAdded) && m.toolsAdded.length > 0) || (Array.isArray(m.toolsRemoved) && m.toolsRemoved.length > 0)) {
+					sawPrefix0Field = true;
+				}
+			}
+		} else if (ran(m)) {
+			sawResp = true;
+			hashAtResp = hashPrefix0(sections, tools);
+			hasSystem = false;
+			sawPrefix0Field = false;
+		}
+	}
+	if (!sawResp || !hasSystem) return { dirty: false, prefix0: false, hasSystem: false };
+	if (!sawPrefix0Field) return { dirty: false, prefix0: false, hasSystem: true };
+	const changed = hashPrefix0(sections, tools) !== hashAtResp;
+	return { dirty: changed, prefix0: changed, hasSystem: true };
 }
 
 export const lastMessageMs = (branch: Any[]): number => cacheActivity(branch).ms;

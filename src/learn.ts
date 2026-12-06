@@ -544,7 +544,7 @@ export function record(
 			...(u.total >= 2048 ? { tot: Math.round(u.total) } : {}),
 			...(b >= 0 ? { b, a: (u.alive ? 1 : 0) as 0 | 1 } : {}),
 			...(hasSysKill ? { sk: (u.sysKill ? 1 : 0) as 0 | 1 } : {}),
-			...(hasCall ? { call: [Math.round(u.call!.ms), Math.round(u.call!.tokens)] as [number, number] } : {}),
+			...(hasCall ? { call: [u.call!.ms, u.call!.tokens] as [number, number] } : {}),
 			...(hasSess ? { mode: u.sessionLen!.mode, n: Math.round(u.sessionLen!.reqs) } : {}),
 		};
 		const before = appendWalEvent(path, ev);
