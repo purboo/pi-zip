@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.5.0
+
+- **System-prompt drift governance**: `cache.ts` / `core.ts` / `run.ts` now censor survival-learning intervals across
+  mid-session `role: "system"` entries and wire `system + tools` SHA-1 changes so gateway prompt/tool updates no longer
+  corrupt `cache-survival.json` TTL bins. When prefix-0 drift (`sections` / `toolsAdded` / `toolsRemoved`) is detected
+  at an explicit cold boundary (`n >= 5` and high observed `sysKill`) or automatic cold boundary, pi-zip safely rides
+  the already-invalidated cache boundary with a fast folds-only pass (and never projects draft cuts mid-run).
+- **Concurrency-safe survival learning (`learn.ts`)**: Replaced shared RMW overwrites of `cache-survival.json` with a
+  lock-free per-process WAL CRDT (`events.<pid>.<startTs>.ndjson`) with atomic 10 s lease compaction, dead-PID shard GC,
+  7-day wall-clock decay, a 2-float Betting e-CUSUM regime-shift detector (Theta = 30, one-sided soft reset), and
+  non-enumerable `sysKill` / `callRate` (Q90) / `sessionLen` metadata.
+- **Dual-channel `zip_recall` (`recall.ts`)**: Preserved 100% byte-lossless direct recall (`handle`, `handles`, `range`,
+  `offset`, `limit` without `grep`) while isolating `grep` search onto a bounded search channel: lines > 400 chars slice
+  into +/-160-char match windows with exact offset coordinates, replaces the 400-hit early stop with per-output caps
+  (`PER_OUTPUT_MAX_HITS = 3`) and a 1,800 ms scan budget, prepends a compact Hit Map for multi-output matches, enforces
+  fair per-output quotas, and adds an optional `tool` filter.
+- **Pure-structural placeholder engine (`placeholder.ts`)**: Hard-capped folded placeholders at `PH_MAX_CHARS = 1,280`
+  with zero tool-name or key-name hardcoding, adding multi-line envelope unwrapping (including truncated single-line
+  JSON field extraction), structural JSON scoring, template-normalized MMR line deduplication, markdown/symbol TOC
+  extraction, and universal outcome hints.
+- **Bounded, high-signal marathon summaries (`summary.ts`, `plan.ts`)**: Enforced a hard 7,000-tok4 (`28,000`-char)
+  summary ceiling (`16,000`-char starvation-free water-filling skeleton + `10,000`-char single-layer anchored narrative),
+  breaking unbounded `prevSum` growth across hundreds of compactions. Added deterministic `## Pinned user constraints
+  (verbatim)`, a 3-tier `## Entity handle directory`, an `## Active state & async tasks` lead section, and fixed
+  cross-compaction handle-index ordering so newer handles are never evicted ahead of older ones.
+- **Stale-read priority folding (`plan.ts`, `guard.ts`, `core.ts`)**: Older `read` tool outputs superseded by a later
+  overlapping `read` or `edit`/`write` on the same path become priority tier-0 fold candidates after a short request
+  cooldown (`STALE_READ_COOL = 6`, or `0` for errored reads superseded by a clean read), while protecting large full-file
+  reads from localized edits, disjoint slices, and recent-error causal context, with independent guard verification.
+- **Robust calibration, hazard kernel, and planner speed (`plan.ts`, `formal/`)**: Upgraded affine calibration to
+  Theil-Sen + 2-step Huber (`n >= 4`, OLS fallback at `n === 3`), integrated the Lean 4-verified `hazardIntegral` kernel
+  (data-driven after >= 5 completed sessions, mirrored in `formal/src/law.rs`), and added call-stack-local `want()`
+  memoization (~18x faster on large sessions, bit-identical results).
+- **Adaptive pre-room summaries and tighter stall bounds (`core.ts`, `run.ts`, `summary.ts`)**: Added Q90-scaled
+  `preRoomHorizon()` background preparation, >= 80% overlap tolerant reuse of in-flight background summaries across small
+  cut shifts, a tightened `45 s` foreground room-wait timeout (`120 s` background ceiling), and a TUI-only unref'd
+  elapsed ticker.
+
 ## 0.4.17
 
 - Calibration (`calibrate()`) now detects sliced/promoted fork branches whose history before the first compaction's
