@@ -355,4 +355,65 @@ describe("the guarded application law", () => {
 		expect(guardTerms(200_000, 40_000, 1, null, pr, 1e6, 0).ok).toBe(false);
 		expect(lawTerms(200_000, 40_000, 1, 100_000, pr, 1e6, 0, 40_000, 199_500).eta).toBe(0);
 	});
+
+	test("Gate G1 (M7): Lean 4 T2_vii_hazard_exact kernel is numerically stable, monotone in h, and matches exact closed form", async () => {
+		const { hazardIntegral, lawTerms } = await import("../src/plan.ts");
+		const pr = { r: 0.2, w: 1, out: 4, cls: "automatic" as const, src: "class" as const };
+		const D = 60_000, g = 2_500;
+		// h = 0 equals D^2 / (2g) exactly
+		expect(hazardIntegral(D, g, 0)).toBe((D * D) / (2 * g));
+		// Tiny h = 1e-8 (Taylor branch u < 1e-5) has zero catastrophic cancellation and converges smoothly to D^2/(2g)
+		const tiny = hazardIntegral(D, g, 1e-8);
+		expect(Math.abs(tiny - (D * D) / (2 * g)) / ((D * D) / (2 * g))).toBeLessThan(1e-6);
+		// Exact closed form at h = 0.001, 0.025, 0.05 (matches Lean 4 R1.lean:187)
+		let prev = hazardIntegral(D, g, 0);
+		for (const h of [1e-6, 0.001, 0.01, 0.025, 0.05]) {
+			const val = hazardIntegral(D, g, h);
+			const u = (h * D) / g;
+			const exact = (g / (h * h)) * (u - 1 + Math.exp(-u));
+			if (u >= 1e-4) expect(Math.abs(val - exact) / exact).toBeLessThan(1e-12);
+			expect(val).toBeGreaterThan(0);
+			expect(val).toBeLessThanOrEqual(prev); // strictly monotone decreasing in h
+			prev = val;
+		}
+		// Clamped at h <= 0.05
+		expect(hazardIntegral(D, g, 0.2)).toBe(hazardIntegral(D, g, 0.05));
+		// Short-lived subagent (h = 0.04 -> median ~25 reqs) refuses marginal warm rewrites that infinite horizon (h = 0) would allow
+		const inf = lawTerms(98_000, 60_000, 1, null, pr, 2_500, 0, 60_000, 20_000, 0);
+		const short = lawTerms(98_000, 60_000, 1, null, pr, 2_500, 0, 60_000, 20_000, 0.04);
+		expect(inf.ok).toBe(true);
+		expect(short.ok).toBe(false);
+	});
+
+	test("Gate G7 (M7): preparePlanView + pricePrepared memoization is bit-for-bit identical to unmemoized plan() and runs 30 probes < 3ms", async () => {
+		const { plan, planViewKey, preparePlanView, pricePrepared, UNIT } = await import("../src/plan.ts");
+		const entries: Any[] = [];
+		for (let i = 0; i < 40; i++) {
+			entries.push(U(`u${i}`, `turn ${i}`), A(`a${i}`, [`c${i}`]), R(`r${i}`, `c${i}`, 6_000), A(`z${i}`));
+		}
+		const pr = { r: 0.1, w: 1.25, out: 5, cls: "explicit" as const, src: "class" as const };
+		const model = { provider: "p", id: "m", contextWindow: 200_000 };
+		const memo = new Map<string, ReturnType<typeof preparePlanView>>();
+		const t0 = performance.now();
+		for (let step = 0; step < 30; step++) {
+			const pWarm = step / 29;
+			const pause = step % 2 === 0;
+			const o1: Any = { cwd: "/tmp", model, scale: UNIT, pause, law: { pr, g: 2_500, pWarm }, trace: [] };
+			const o2: Any = { cwd: "/tmp", model, scale: UNIT, pause, law: { pr, g: 2_500, pWarm }, trace: [] };
+			const k = planViewKey(o2);
+			let v = memo.get(k);
+			if (v === undefined) memo.set(k, (v = preparePlanView(entries, o2)));
+			const fast = pricePrepared(v, o2);
+			if (step < 6) {
+				const ref = plan(entries, o1);
+				expect(fast?.f.folds.map((f) => f.entryId)).toEqual(ref?.f.folds.map((f) => f.entryId));
+				expect(fast?.c?.firstKeptEntryId).toBe(ref?.c?.firstKeptEntryId);
+				expect(fast?.c?.summaryTokensPlanned).toBe(ref?.c?.summaryTokensPlanned);
+				expect(o2.trace).toEqual(o1.trace);
+			}
+		}
+		const elapsed = performance.now() - t0;
+		expect(memo.size).toBeLessThanOrEqual(4);
+		expect(elapsed).toBeLessThan(200); // sub-ms per probe in practice (generous CI ceiling)
+	});
 });

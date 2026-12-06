@@ -66,7 +66,6 @@ const WAL_COMPACT_EVENTS = 64;
 const CACHE_TTL_MS = 5_000;
 const SESSION_LEN_CAP = 64;
 export const HAZARD_MAX = 0.05;
-const HAZARD_PRIOR: Record<"tui" | "non-tui", number> = { tui: 0.001, "non-tui": 0.025 };
 
 interface WalEvent {
 	v: 2;
@@ -598,10 +597,10 @@ export function callLatencyQ90(f: StatsFile | undefined, key: string, prefixToke
 	return undefined;
 }
 
-/** Finite-horizon session termination hazard rate h = min(0.05, 1 / medianSessionLen(mode)), cold-started from mode prior. */
+/** Data-driven finite-horizon session termination hazard rate h = min(0.05, 1 / medianSessionLen(mode)); 0 until >= 5 sessions observed. */
 export function hazardRate(f: StatsFile | undefined, mode: "tui" | "non-tui"): number {
 	const arr = statsMetaOf(f).sessionLen[mode];
-	if (!arr || arr.length < 5) return HAZARD_PRIOR[mode];
+	if (!arr || arr.length < 5) return 0;
 	const sorted = [...arr].sort((a, b) => a - b);
 	const mid = sorted.length >> 1;
 	const med = sorted.length % 2 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);

@@ -1272,7 +1272,7 @@ pub fn law_mismatch(r: &R, i: usize) -> Option<String> {
                     }
                 }
                 let room = if s.at == "summary" { None } else { Some(r.st[i].room) };
-                let mut m = with_tail(law(s.b, s.a, pt.p, room, Some(pr), gg, call, t), s.b, s.a, room, pr, s.keep);
+                let mut m = with_tail(crate::law::law_h(s.b, s.a, pt.p, room, Some(pr), gg, call, t, s.h.unwrap_or(0.0)), s.b, s.a, room, pr, s.keep);
                 if s.at == "guard" {
                     let effective = m.k - m.eta * (s.b - s.a);
                     let paid = pr.r * (s.rent.unwrap_or(0.0) + s.b - s.a);

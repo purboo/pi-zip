@@ -215,9 +215,9 @@ describe("learned cache survival", () => {
 		record("lat/m", { explicit: false, total: 50_000, call: { ms: 25_000, tokens: 50_000 } }, path);
 		const q90 = callLatencyQ90(loadStats(path), "lat/m", 80_000)!;
 		expect(q90).toBeGreaterThan(18_000);
-		// Hazard rate: cold start priors, then adaptive median clamped at HAZARD_MAX = 0.05
-		expect(hazardRate(loadStats(path), "tui")).toBe(0.001);
-		expect(hazardRate(loadStats(path), "non-tui")).toBe(0.025);
+		// Hazard rate: data-driven (0 until >= 5 completed sessions), then adaptive median clamped at HAZARD_MAX = 0.05
+		expect(hazardRate(loadStats(path), "tui")).toBe(0);
+		expect(hazardRate(loadStats(path), "non-tui")).toBe(0);
 		for (const n of [10, 12, 14, 15, 16]) recordSessionLen("non-tui", n, path);
 		expect(hazardRate(loadStats(path), "non-tui")).toBe(HAZARD_MAX); // 1/14 > 0.05 -> clamped
 		for (const n of [400, 500, 600, 700, 800]) recordSessionLen("tui", n, path);

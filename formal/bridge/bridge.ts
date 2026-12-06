@@ -561,7 +561,7 @@ async function runTrace(tr: Any): Promise<Any> {
 			const planned = plan.planContext(cap.entries, { ...o, application: false, ready: [], trace: [] });
 			const c = r ? (r.scale?.c ?? r.k ?? 1) : 1;
 			const after = r ? r.ctxAfterFolds - (r.cutIdx !== null ? c * (r.prefixTokens - r.summaryTokensPlanned) : 0) : null;
-			out.push({ plannedPlan: !!planned, plannedFolds: planned?.folds.map((f: Any) => f.entryId) ?? [], plannedCut: planned?.firstKeptEntryId ?? null, b2b: !!o.application && !!o.justEdited && p >= 0.5, plannedAfter: planned ? planned.ctxAfterFolds - planned.scale.c * (planned.prefixTokens - planned.summaryTokensPlanned) : null, p, actual: p === actual, mode, plan: !!r, folds: r ? r.folds.map((f: Any) => f.entryId) : [], cut: r?.firstKeptEntryId ?? null, prefix: r ? c * r.prefixTokens : 0, sum: r ? c * r.summaryTokensPlanned : 0, before: r?.ctxTokens ?? null, afterFolds: r ? r.ctxAfterFolds : null, after, law: o.trace.map((t: Any) => ({ at: t.where, ok: t.ok, B: t.B, A: t.A, T: t.T, K: t.K, phi: t.phi, eta: t.eta, keep: t.keep, ...(t.rent !== undefined ? { rent: t.rent } : {}), ...(t.cut !== undefined ? { cut: t.cut } : {}), ...(t.ready ? { ready: true } : {}), ...(t.key ? { key: t.key } : {}) })) });
+			out.push({ plannedPlan: !!planned, plannedFolds: planned?.folds.map((f: Any) => f.entryId) ?? [], plannedCut: planned?.firstKeptEntryId ?? null, b2b: !!o.application && !!o.justEdited && p >= 0.5, plannedAfter: planned ? planned.ctxAfterFolds - planned.scale.c * (planned.prefixTokens - planned.summaryTokensPlanned) : null, p, actual: p === actual, mode, plan: !!r, folds: r ? r.folds.map((f: Any) => f.entryId) : [], cut: r?.firstKeptEntryId ?? null, prefix: r ? c * r.prefixTokens : 0, sum: r ? c * r.summaryTokensPlanned : 0, before: r?.ctxTokens ?? null, afterFolds: r ? r.ctxAfterFolds : null, after, law: o.trace.map((t: Any) => ({ at: t.where, ok: t.ok, B: t.B, A: t.A, T: t.T, K: t.K, phi: t.phi, eta: t.eta, keep: t.keep, ...(t.h ? { h: t.h } : {}), ...(t.rent !== undefined ? { rent: t.rent } : {}), ...(t.cut !== undefined ? { cut: t.cut } : {}), ...(t.ready ? { ready: true } : {}), ...(t.key ? { key: t.key } : {}) })) });
 		}
 		return { room: !!cap.room, at: cap.at, mode: cap.mode, p: actual, pause: !!cap.o.pause, g: cap.o.law?.g ?? null, pr: cap.o.law?.pr ?? null, grid: out };
 	}
@@ -1267,7 +1267,7 @@ async function runTrace(tr: Any): Promise<Any> {
 /** The real lawTerms on a list of numeric points (the symbolic lemmas are also checked against the code itself). */
 function lawGrid(tr: Any) {
 	const res = (tr.lawgrid as Any[]).map((q: Any) => {
-		const t = plan.lawTerms(q.B, q.A, q.P, q.room ?? null, q.pr ?? null, q.g, q.call ?? 0, q.T ?? q.A);
+		const t = plan.lawTerms(q.B, q.A, q.P, q.room ?? null, q.pr ?? null, q.g, q.call ?? 0, q.T ?? q.A, undefined, q.h ?? 0);
 		const num = (x: number) => (Number.isFinite(x) ? x : x > 0 ? "inf" : x < 0 ? "-inf" : null);
 		return { ok: t.ok, K: num(t.K), eta: num(t.eta), phi: num(t.phi) };
 	});

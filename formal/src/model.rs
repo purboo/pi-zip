@@ -444,6 +444,7 @@ pub struct Prices {
 pub struct LawStep {
     pub keep: Option<f64>,
     pub rent: Option<f64>,
+    pub h: Option<f64>,
     pub at: String,
     pub ok: bool,
     #[serde(rename = "B")]

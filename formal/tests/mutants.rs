@@ -149,7 +149,7 @@ fn lw_summary_call_is_priced() {
 #[test]
 fn lw_plan_step_call_is_pinned_both_ways() {
     caught_all("lw1", "plan.ts", &[("gate(\"plan\", real(ctxEst), real(ctxAfterFolds - pre[k] + S(pre[k])), room, call,", "gate(\"plan\", real(ctxEst), real(ctxAfterFolds - pre[k] + S(pre[k])), room, 0,", 1)], &["LW"], &summary_prepared_away("prompt +1h").replacen(" interactive", " print", 1));
-    caught_all("lw2", "plan.ts", &[("const t = lawTerms(B, A, P, room, pr, g, 0, A, keep), D = B - A;", "const t = lawTerms(B, A, P, room, pr, g, 1000, A, keep), D = B - A;", 1)], &["LW"], &fold_and_recall());
+    caught_all("lw2", "plan.ts", &[("const t = lawTerms(B, A, P, room, pr, g, 0, A, keep, h), D = B - A;", "const t = lawTerms(B, A, P, room, pr, g, 1000, A, keep, h), D = B - A;", 1)], &["LW"], &fold_and_recall());
 }
 
 /// Never wait (0.4.0 step 4): a turn_end whose plan wants a summary that is not ready takes its folds alone and produces the summary in

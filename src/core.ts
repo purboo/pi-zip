@@ -4,7 +4,7 @@
 import { detectCold, modelKey, resolveTtl, type ColdInfo } from "./cache.ts";
 import { validateEdits } from "./guard.ts";
 import { GAP_EDGES, lawPrices, pWarm, type Entry } from "./learn.ts";
-import { buildBlocks, calibrate, compactionRoom, G0, plan, selectPlan, sizeOf, untouchedEst, UNIT, type Block, type Cut, type FoldTarget, type Law, type PlanOpts, type PlanResult, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
+import { buildBlocks, calibrate, compactionRoom, G0, plan, planViewKey, preparePlanView, pricePrepared, selectPlan, sizeOf, untouchedEst, UNIT, type Block, type Cut, type FoldTarget, type Law, type PlanOpts, type PlanResult, type PreparedPlanView, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
 import type { FileRecall } from "./recallfile.ts";
 import { clamp, PRODUCT, type Any } from "./util.ts";
 
@@ -34,6 +34,7 @@ export interface Learned {
 	tier?: "short" | "long";
 	g: number;
 	justEdited: boolean; // the newest response answered a request that first carried an edit (no back-to-back warm rewrites)
+	h?: number; // finite-horizon session termination hazard rate (0 until >= 5 sessions observed)
 }
 
 /** What the planner reads besides the branch: the model, the working directory, the system prompt and tools, Pi's compaction reserve,
@@ -144,8 +145,13 @@ export function grow(g: number, deltas: number[], d: number): { g: number; delta
 
 // ---- law ----------------------------------------------------------------------------------------------------------------------
 
-/** The law's inputs at P(warm) `pWarm`: the class prices of Λ's model (its tier decides the 1-hour premium), growth g, P. */
-export const lawOf = (branch: Any[], lam: Learned, pWarm: number): Law => ({ pr: lawPrices(lam.ent?.cls, resolveTtl(lam.model, branch, lam.tier).ms >= 3_600_000), g: lam.g, pWarm });
+/** The law's inputs at P(warm) `pWarm`: the class prices of Λ's model (its tier decides the 1-hour premium), growth g, P, optional hazard h. */
+export const lawOf = (branch: Any[], lam: Learned, pWarm: number): Law => ({
+	pr: lawPrices(lam.ent?.cls, resolveTtl(lam.model, branch, lam.tier).ms >= 3_600_000),
+	g: lam.g,
+	pWarm,
+	...(lam.h && lam.h > 0 ? { h: lam.h } : {}),
+});
 
 // ---- plan ---------------------------------------------------------------------------------------------------------------------
 
@@ -169,11 +175,30 @@ export function rentOf(branch: Any[]): number {
 /** A summary a plan may take: produced and ready (`running` false), or still being written. */
 export interface Avail { key: string; running: boolean; summaryTokens?: number }
 
-/** Production reads the same tuple, including structurally eligible ready/running summaries. No application test suppresses Y. */
-export function candidateOf(entries: Any[], opts: (cutAt?: string, foldsOnly?: boolean, ready?: readonly string[]) => { o: PlanOpts; cal?: Scale }, avail: readonly Avail[], _where: string, foldsOnly = false) {
+/** Production reads the same tuple, including structurally eligible ready/running summaries. Optional call-stack-local `memo` avoids
+ *  rebuilding blocks/folds across ~30 gapS probes in want() while keeping results bit-for-bit identical (never shares trace). */
+export function candidateOf(
+	entries: Any[],
+	opts: (cutAt?: string, foldsOnly?: boolean, ready?: readonly string[]) => { o: PlanOpts; cal?: Scale },
+	avail: readonly Avail[],
+	_where: string,
+	foldsOnly = false,
+	memo?: Map<string, PreparedPlanView | null>,
+) {
 	const { o, cal } = opts(undefined, foldsOnly, avail.map((a) => a.key));
 	o.readySizes = Object.fromEntries(avail.filter((a) => a.summaryTokens !== undefined).map((a) => [a.key, a.summaryTokens!]));
-	const q = plan(entries, o);
+	let q: ReturnType<typeof plan>;
+	if (memo) {
+		const k = planViewKey(o);
+		let v = memo.get(k);
+		if (v === undefined) {
+			v = preparePlanView(entries, o);
+			memo.set(k, v);
+		}
+		q = pricePrepared(v, o);
+	} else {
+		q = plan(entries, o);
+	}
 	return { r: { o, cal: o.scale ?? cal ?? UNIT, p: q?.a ?? q?.c ?? null } };
 }
 

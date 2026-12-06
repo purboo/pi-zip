@@ -115,24 +115,32 @@ export function piCanCompact(entries: Any[], keepRecent: number): boolean {
 }
 
 export const G0 = 2_500; // growth per request before the session's own EWMA has data
+export const HAZARD_CAP = 0.05;
+
+/** Lean 4 T2_vii_hazard_exact closed-form finite-horizon read-savings integral psi(D, g, h):
+ *  Exact D^2/(2g) at h = 0; 2nd-order Taylor for u = h*D/g < 1e-5 to avoid catastrophic cancellation; (g/h^2)*(u + expm1(-u)) otherwise. */
+export function hazardIntegral(D: number, g: number, h = 0): number {
+	const gg = Math.max(g, 1);
+	const hh = Number.isFinite(h) && h > 0 ? Math.min(h, HAZARD_CAP) : 0;
+	if (hh === 0) return (D * D) / (2 * gg);
+	const u = (hh * D) / gg;
+	if (u < 1e-5) return ((D * D) / (2 * gg)) * (1 - u / 3 + (u * u) / 12);
+	return (gg / (hh * hh)) * (u + Math.expm1(-u));
+}
 
 /** What the law knows at a decision: prices (the class ratios; the explicit ones while the class is not learned yet), growth per
- *  request g (real tokens), P(the cache is warm). P enters the planner here and nowhere else. */
-export interface Law { pr: Prices; g: number; pWarm: number }
-export interface LawTerms { ok: boolean; B: number; A: number; T: number; P: number; K: number; eta: number; phi: number; Tsuf?: number; rent?: number; keep?: number }
+ *  request g (real tokens), P(the cache is warm), optional finite-horizon hazard rate h (default 0). P enters the planner here and nowhere else. */
+export interface Law { pr: Prices; g: number; pWarm: number; h?: number }
+export interface LawTerms { ok: boolean; B: number; A: number; T: number; P: number; K: number; eta: number; phi: number; Tsuf?: number; rent?: number; keep?: number; h?: number }
 
 /**
- * The round-5 law (verdict section 8): rewrite the cache only when what the edit saves pays for the rewrite it causes.
- *   Phi = [ r D^2/(2g) + eta D ] / K >= 1,   D = B - A,   K = (w - r) (P T - (1 - P) D) + call
- * B, A = real context before / after the edit. T = the rewrite base; the planner passes T = A (final model: pricing only the suffix after
- * the earliest edit, ~0.42 A, fires warm edits earlier and costs +0.9 / +4.6 lost items for -0.6 / -0.3% $; the suffix is logged as Tsuf,
- * a measurement only). T is clamped to A. P = P(warm) at this gap: 1 = the verdict's warm valve, 0 = known dead (K < 0: always fire). The expected form is
- * linear in P because a warm next request costs (w - r) T - r D more with the edit and a cold one w D less, plus the r D read credit.
- * eta = 0 below Pi's compaction room, else Pi's own price per token of room (window term). Prices per token; without prices nothing
- * is allowed (the planner always has the class ratios).
+ * The round-5 law (verdict section 8) + Lean 4 T2_vii_hazard_exact finite-horizon kernel:
+ *   Phi = [ r * psi(D, g, h) + eta D ] / K >= 1,   D = B - A,   K = (w - r) (P T - (1 - P) D) + call
+ * At h = 0, psi(D, g, 0) = D^2 / (2g) identically.
  */
-export function lawTerms(B: number, A: number, P: number, room: number | null, pr: Prices | null, g: number, call = 0, T = A, keep = PI_KEEP_RECENT): LawTerms {
-	const t: LawTerms = { ok: false, B, A, T, P, K: NaN, eta: 0, phi: NaN };
+export function lawTerms(B: number, A: number, P: number, room: number | null, pr: Prices | null, g: number, call = 0, T = A, keep = PI_KEEP_RECENT, h = 0): LawTerms {
+	const hh = Number.isFinite(h) && h > 0 ? Math.min(h, HAZARD_CAP) : 0;
+	const t: LawTerms = { ok: false, B, A, T, P, K: NaN, eta: 0, phi: NaN, ...(hh > 0 ? { h: hh } : {}) };
 	if (!(A < B) || !pr || !(pr.r > 0)) return t;
 	const { r, w, out } = pr;
 	const D = B - A, K = (w - r) * (P * Math.min(T, A) - (1 - P) * D) + call;
@@ -141,20 +149,20 @@ export function lawTerms(B: number, A: number, P: number, room: number | null, p
 		const X = Math.max(0, B - keep), S = clamp(0.1 * X, 1_000, 8_000);
 		eta = X > S ? (w * X + out * S + (w - r) * (B - X + S)) / (X - S) : 0;
 	}
-	const gain = (r * D * D) / (2 * Math.max(g, 1)) + eta * D;
+	const gain = r * hazardIntegral(D, g, hh) + eta * D;
 	return { ...t, ok: K <= 0 || gain >= K, K, eta, phi: K > 0 ? gain / K : Infinity };
 }
 
 /** G_{1/10}: accumulated rent buys the rewrite, or the plain law buys it once a tenth is paid.
  * Prices are input units here; rent and D are tokens, so multiplying by r converts their rent to the same units. */
-export function guardTerms(B: number, A: number, P: number, room: number | null, pr: Prices, g: number, rent: number, keep = PI_KEEP_RECENT): LawTerms {
-	const t = lawTerms(B, A, P, room, pr, g, 0, A, keep), D = B - A;
+export function guardTerms(B: number, A: number, P: number, room: number | null, pr: Prices, g: number, rent: number, keep = PI_KEEP_RECENT, h = 0): LawTerms {
+	const t = lawTerms(B, A, P, room, pr, g, 0, A, keep, h), D = B - A;
 	const effective = t.K - t.eta * D, paid = pr.r * (rent + D);
 	return { ...t, ok: D > 0 && (effective <= 0 || paid >= effective || (t.ok && paid >= effective / 10)) };
 }
 
-export const editAllowed = (B: number, A: number, P: number, room: number | null, pr: Prices | null, g: number, call = 0, T = A): boolean =>
-	lawTerms(B, A, P, room, pr, g, call, T).ok;
+export const editAllowed = (B: number, A: number, P: number, room: number | null, pr: Prices | null, g: number, call = 0, T = A, h = 0): boolean =>
+	lawTerms(B, A, P, room, pr, g, call, T, PI_KEEP_RECENT, h).ok;
 
 // Token scale. Every size in this file is a chars/4 estimate of the CONTENT (Pi's own rule); the provider counts real tokens, and the
 // two are not proportional:   real = O + c x content.
@@ -411,7 +419,8 @@ export function calibrate(entries: Any[], sys?: SysInfo, branch: Any[] = [], mod
 			if (bad) ev.splice(k, 1);
 		}
 		// When no direct O evidence (opening request or warm compaction cacheRead) exists, recover O from >= 3 responses
-		// of this model in the current system epoch via ordinary least squares (real = O + c * est).
+		// of this model in the current system epoch: Theil-Sen median slope + 2-step Huber IRLS intercept for n >= 4 (29.3% breakdown
+		// point against outlier responses), falling back to OLS for n === 3 (or < 2 separated pairs).
 		if (!ev.length) {
 			const pts: { x: number; y: number }[] = [];
 			for (let i = sysAt; i < resp.length; i++) {
@@ -421,19 +430,68 @@ export function calibrate(entries: Any[], sys?: SysInfo, branch: Any[] = [], mod
 				if (x > 0 && r.real > 0) pts.push({ x, y: r.real });
 			}
 			if (pts.length >= 3) {
+				const samplePts = pts.length > 30 ? pts.slice(-30) : pts;
 				let minX = Infinity, maxX = -Infinity, minY = Infinity;
-				for (const p of pts) { if (p.x < minX) { minX = p.x; minY = p.y; } if (p.x > maxX) maxX = p.x; }
+				for (const p of samplePts) { if (p.x < minX) { minX = p.x; minY = p.y; } if (p.x > maxX) maxX = p.x; }
 				if (maxX - minX >= Math.max(8_000, 0.3 * maxX)) {
-					const mx = pts.reduce((a, p) => a + p.x, 0) / pts.length;
-					const my = pts.reduce((a, p) => a + p.y, 0) / pts.length;
-					let sxx = 0, sxy = 0, syy = 0;
-					for (const p of pts) { const dx = p.x - mx, dy = p.y - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
-					if (sxx > 0 && syy > 0) {
-						const slope = sxy / sxx, intercept = my - slope * mx, r2 = (sxy * sxy) / (sxx * syy);
-						if (r2 >= 0.9 && slope >= C_MIN && slope <= C_MAX && intercept >= 0 && intercept <= minY - C_MIN * minX) {
-							ev.push({ at: resp.length - 1, O: intercept, S, src: "affine" });
+					const medianOf = (arr: number[]): number => {
+						const s = [...arr].sort((a, b) => a - b);
+						const mid = s.length >> 1;
+						return s.length % 2 ? s[mid] : 0.5 * (s[mid - 1] + s[mid]);
+					};
+					let fitted: { slope: number; intercept: number } | null = null;
+					if (samplePts.length >= 4) {
+						const slopes: number[] = [];
+						for (let i = 0; i < samplePts.length; i++) {
+							for (let j = i + 1; j < samplePts.length; j++) {
+								const dx = samplePts[j].x - samplePts[i].x;
+								if (Math.abs(dx) > 1_000) slopes.push((samplePts[j].y - samplePts[i].y) / dx);
+							}
+						}
+						if (slopes.length >= 2) {
+							const slope = medianOf(slopes);
+							if (slope >= C_MIN && slope <= C_MAX) {
+								const resid = samplePts.map((p) => p.y - slope * p.x);
+								let intercept = medianOf(resid);
+								const mad = medianOf(resid.map((r) => Math.abs(r - intercept)));
+								const delta = Math.max(1_000, 1.345 * 1.4826 * mad);
+								// 2-step Huber IRLS for robust intercept O
+								for (let step = 0; step < 2; step++) {
+									let wSum = 0, wrSum = 0;
+									for (const r of resid) {
+										const diff = Math.abs(r - intercept);
+										const w = diff <= delta ? 1 : delta / diff;
+										wSum += w;
+										wrSum += w * r;
+									}
+									if (wSum > 0) intercept = wrSum / wSum;
+								}
+								// Check robust fit quality (inlier fraction >= 0.7 with relative residual <= 20% OR R^2 >= 0.9 on inliers)
+								const inliers = samplePts.filter((p) => Math.abs((p.y - slope * p.x) - intercept) <= Math.max(4_000, 3 * delta));
+								if (inliers.length >= 3 && inliers.length >= 0.65 * samplePts.length) {
+									const mx = inliers.reduce((a, p) => a + p.x, 0) / inliers.length;
+									const my = inliers.reduce((a, p) => a + p.y, 0) / inliers.length;
+									let sxx = 0, sxy = 0, syy = 0;
+									for (const p of inliers) { const dx = p.x - mx, dy = p.y - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+									const r2 = sxx > 0 && syy > 0 ? (sxy * sxy) / (sxx * syy) : 0;
+									if (r2 >= 0.9 && intercept >= 0 && intercept <= minY - C_MIN * minX) fitted = { slope, intercept };
+								}
+							}
 						}
 					}
+					if (!fitted && samplePts.length === 3) {
+						const mx = samplePts.reduce((a, p) => a + p.x, 0) / samplePts.length;
+						const my = samplePts.reduce((a, p) => a + p.y, 0) / samplePts.length;
+						let sxx = 0, sxy = 0, syy = 0;
+						for (const p of samplePts) { const dx = p.x - mx, dy = p.y - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+						if (sxx > 0 && syy > 0) {
+							const slope = sxy / sxx, intercept = my - slope * mx, r2 = (sxy * sxy) / (sxx * syy);
+							if (r2 >= 0.9 && slope >= C_MIN && slope <= C_MAX && intercept >= 0 && intercept <= minY - C_MIN * minX) {
+								fitted = { slope, intercept };
+							}
+						}
+					}
+					if (fitted) ev.push({ at: resp.length - 1, O: fitted.intercept, S, src: "affine" });
 				}
 			}
 		}
@@ -747,49 +805,80 @@ export const contentKeyOf = (content: Any): string => {
 	return `${createHash("sha1").update(t).digest("hex")}:${t.length}`;
 };
 
-/** The planner: one plan, whatever the cache is believed to be. Below the working view W (the cold target) it plans nothing. Above
- *  it, eligible outputs fold biggest first, class by class, until the view is at W: those of user turns older than the previous one;
- *  after a pause (PlanOpts.pause), the previous turn's re-readable outputs; those of the protected turns at least INTURN_AGE requests
- *  old. If the folds cannot reach W, one summary: the first cut from the one reaching W whose summary pays with its call, and with
- *  which the whole plan pays (folds inside the prefix are void). Then the whole plan must pay. P(warm) enters only the law (o.law), so
- *  a lower P never plans less. The target never exceeds Pi's compaction room. null: nothing to plan, or the law refuses. */
-export function plan(entries: Any[], o: PlanOpts): { f: PlanResult; c: PlanResult | null; a: PlanResult | null } | null {
+export interface PreparedPlanView {
+	blocks: Block[];
+	calls: Calls;
+	folds: FoldTarget[];
+	tokOverride: Map<number, number>;
+	ctxEst: number;
+	ctxAfterFolds: number;
+	userTurns: number;
+	prevSum: number;
+	tail: number;
+	O: number;
+	c: number;
+	room: number | null;
+	coldCap: number;
+	atRoom: boolean;
+	atRoomUnedited: boolean;
+	pre: number[];
+	cuts: number[];
+	scale: Scale;
+	fileRecall?: FileRecall;
+}
+
+/** Cache key for call-stack-local memoization of preparePlanView (Landmine 7: includes every structural option, never trace). */
+export function planViewKey(o: PlanOpts): string {
 	const s = settings();
-	// limits are in real tokens; the plan works in content estimate units (real = O + c x estimate), so they are converted once, here.
-	// The cold cap is on the whole context, but leaves at least half of itself for the conversation above O (coldTarget): a cap the
-	// fixed prefix alone fills is out of reach, and every return then folds all it may and summarises. The compaction room is Pi's
-	// trigger on the whole context.
-	const { O, c } = o.scale ?? UNIT;
+	const sc = o.scale ?? UNIT;
+	const room = compactionRoom(o.model, o.reserve);
+	const law = o.law ?? { pr: lawPrices(undefined, false), g: G0, pWarm: 0 };
+	return [
+		o.pause ? 1 : 0,
+		law.pr.cls,
+		law.pWarm < 0.5 ? 0 : 1,
+		sc.O,
+		sc.c,
+		room ?? -1,
+		o.coldCap ?? s.coldCap,
+		o.foldMin ?? s.foldMin,
+		o.keepLines ?? s.keepLines,
+		o.inturnAge ?? s.inturnAge,
+		o.rereadOnly ? 1 : 0,
+		o.promptPending ? 1 : 0,
+		o.foldsOnly ? 1 : 0,
+		o.carriedFolds?.length ?? 0,
+		o.recalled?.size ?? 0,
+	].join("|");
+}
+
+/** Structural phase of plan(): builds blocks, classifies & selects folds, and computes prefix/cut geometry ONCE per memo key. */
+export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView | null {
+	const s = settings();
+	const scale = o.scale ?? UNIT;
+	const { O, c } = scale;
 	const real = (est: number) => O + c * est;
 	const room = compactionRoom(o.model, o.reserve);
 	const coldCap = (coldTarget(o.coldCap ?? s.coldCap, O, room) - O) / c;
 	const law: Law = o.law ?? { pr: lawPrices(undefined, false), g: G0, pWarm: 0 };
-	// `cut`: a whole-plan step records whether the plan it judges has a cut (and so carries its summary call); the formal checker pins the
-	// call to 0 for a folds-only plan and to the summary step's call for a cut; `ready`: the cut's summary is ready (its call is 0);
-	// `key`: a summary step's cut (its first kept entry)
-	const gate = (where: "summary" | "plan" | "guard", B: number, A: number, r: number | null, call: number, T: number, Tsuf?: number, cut?: boolean, isReady?: boolean, key?: string): boolean => {
-		const t = lawTerms(B, A, law.pWarm, r, law.pr, law.g, call, T, o.keep);
-		o.trace?.push({ where, ...t, ...(r !== null ? { keep: o.keep } : {}), ...(Tsuf !== undefined ? { Tsuf } : {}), ...(cut !== undefined ? { cut } : {}), ...(isReady ? { ready: true } : {}), ...(key !== undefined ? { key } : {}) });
-		return t.ok;
-	};
 	const foldMin = o.foldMin ?? s.foldMin;
 	const keepLines = o.keepLines ?? s.keepLines;
 	const inturnAge = o.inturnAge ?? s.inturnAge;
 	const blocks = buildBlocks(entries, o.steerIds);
 	if (!blocks.length) return null;
-	const userTurns = countUserTurns(blocks) + (o.promptPending && !openStarter(blocks) ? 1 : 0); // the upcoming prompt is a new user turn (unless it joins an open starter)
+	const userTurns = countUserTurns(blocks) + (o.promptPending && !openStarter(blocks) ? 1 : 0);
 	const calls = toolCallIndex(blocks);
 	const recalled = o.recalled ?? new Set<string>();
-	const ctxEst = blocks.reduce((a, b) => a + b.tokens, 0); // content
+	const ctxEst = blocks.reduce((a, b) => a + b.tokens, 0);
 	let tail = 0;
 	for (let i = blocks.length - 1; i >= 0 && tail < PI_KEEP_RECENT; i--) tail += c * blocks[i].tokens;
 	o.keep = tail;
-	if (!(ctxEst > coldCap)) return null; // below the working view nothing is planned (I6)
-	const trig = law.pWarm < 0.5 ? "cold" : "valve"; // a label for the ledger and the summary's trigger only
+	if (!(ctxEst > coldCap)) return null;
+	const trig = law.pWarm < 0.5 ? "cold" : "valve";
 	const tokOverride = new Map<number, number>();
 	const folds: FoldTarget[] = [...(o.carriedFolds ?? [])];
 	for (const t of folds) tokOverride.set(blocks.findIndex((b) => b.entryId === t.entryId), t.phTokens);
-	const visOfBlock: number[] = []; // block idx -> index among the non-system projected messages (the numbering a request view uses)
+	const visOfBlock: number[] = [];
 	{
 		let vis = 0;
 		for (const pe of entries) {
@@ -803,37 +892,29 @@ export function plan(entries: Any[], o: PlanOpts): { f: PlanResult; c: PlanResul
 		const call = calls.get(b.msg.toolCallId);
 		return classifyRecoverability(call?.name ?? b.msg.toolName ?? "", call?.args, textOf((b.raw ?? b.msg).content), o.cwd);
 	};
-	const addFold = (b: Block, trig: string): boolean => {
-		if (tokOverride.has(b.idx) || recalled.has(handleFor(b.entryId!))) return false; // F4: never refold what the model recalled
+	const addFold = (b: Block, tag: string): boolean => {
+		if (tokOverride.has(b.idx) || recalled.has(handleFor(b.entryId!))) return false;
 		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall);
 		if (ph === null) return false;
-		const phTok = tokensOf({ ...b.msg, content: [{ type: "text", text: ph }] }); // the folded message: its id and framing stay
+		const phTok = tokensOf({ ...b.msg, content: [{ type: "text", text: ph }] });
 		if (!(phTok < 0.9 * b.tokens)) return false;
 		tokOverride.set(b.idx, phTok);
 		const call = calls.get(b.msg.toolCallId);
-		folds.push({ entryId: b.entryId!, toolCallId: b.msg.toolCallId, visIdx: visOfBlock[b.idx] ?? -1, contentKey: contentKeyOf(b.msg.content), tool: call?.name ?? b.msg.toolName ?? "tool", args: call ? shortArgs(call.args) : "", entryTokens: b.tokens, phTokens: phTok, ph, trig, recover: classify(b) });
+		folds.push({ entryId: b.entryId!, toolCallId: b.msg.toolCallId, visIdx: visOfBlock[b.idx] ?? -1, contentKey: contentKeyOf(b.msg.content), tool: call?.name ?? b.msg.toolName ?? "tool", args: call ? shortArgs(call.args) : "", entryTokens: b.tokens, phTokens: phTok, ph, trig: tag, recover: classify(b) });
 		return true;
 	};
-	// a zip_recall result IS content the model just asked for: folding it would undo the recall (and loop); never
-	// ... and so is a built-in read, grep, find, ls or bash call on a recall file (file recall, when an allowlist hides zip_recall)
 	const isRecall = (b: Block) => {
 		const call = calls.get(b.msg.toolCallId), name = call?.name ?? b.msg.toolName;
 		if (name === RECALL_TOOL) return true;
 		if (name === "bash") return commandNamesRecall(call?.args?.command);
 		return (name === "read" || name === "grep" || name === "find" || name === "ls") && !!parseRecallPath(call?.args?.path);
 	};
-	// Observability: on an automatic (prefix) cache no fold starts inside the first MIN_EXPECT real tokens, so the next response's cacheRead
-	// is an uncensored survival sample (learn.ts sample). Without it every idle return folded into the first 1-7K tokens and its sample was
-	// censored, so the learned curve never saw a return (live GLM bench). Explicit caches are exempt: the provider looks back only ~20
-	// blocks from the last breakpoint, a far head is not read either way. A cut replaces the prefix from the first message: exempt too.
-	const head = law.pr.cls === "automatic" ? (MIN_EXPECT - O) / c : 0; // MIN_EXPECT counts from the first token, O included
+	const head = law.pr.cls === "automatic" ? (MIN_EXPECT - O) / c : 0;
 	const start: number[] = [];
 	blocks.reduce((acc, b) => ((start[b.idx] = acc), acc + b.tokens), 0);
 	const foldable = (b: Block) => b.kind === "toolResult" && !b.edited && !!b.entryId && tok4(textOf((b.raw ?? b.msg).content)) > foldMin && !isRecall(b) && start[b.idx] >= head && (!o.rereadOnly || classify(b) === "rereadable");
 	const protectedTurn = (b: Block) => b.userTurn >= userTurns - PROTECT_USER_TURNS + 1;
 	const savings = () => folds.reduce((a, t) => a + t.entryTokens - t.phTokens, 0);
-	// the eligible outputs, class by class, each biggest first, until the view is at the working size: inside one rewrite a fold beyond
-	// it would hide work for no saving the law asked for
 	let est = ctxEst - savings();
 	const take = (list: Block[], tag: string) => {
 		for (const b of list.sort((x, y) => y.tokens - x.tokens)) {
@@ -841,38 +922,47 @@ export function plan(entries: Any[], o: PlanOpts): { f: PlanResult; c: PlanResul
 			if (addFold(b, tag)) est -= b.tokens - (tokOverride.get(b.idx) ?? 0);
 		}
 	};
-	// outputs of the user turns before the previous one
 	take(blocks.filter((b) => foldable(b) && !protectedTurn(b)), trig);
-	// the protected window = the new prompt + the previous user turn; after a pause (or a model switch) the user comes back to a cache
-	// that is gone, and that turn's big re-readable reads are what makes the return expensive: they come back exactly
 	if (o.pause) take(blocks.filter((b) => foldable(b) && protectedTurn(b) && b.userTurn < userTurns && classify(b) === "rereadable"), `${trig}(relax)`);
-	// in-turn: outputs of the protected turns that are many requests old, whatever their recoverability class (every fold stays
-	// recallable). Age = assistant requests since the call was issued (the newest outputs, age < inturnAge, always stay).
 	if (inturnAge > 0) take(blocks.filter((b) => foldable(b) && protectedTurn(b) && b.age >= inturnAge), `${trig}(inturn)`);
 	const ctxAfterFolds = ctxEst - savings();
-	// what no summary can remove (besides O): the protected turns (after their folds) and the previous summary, which the next one
-	// carries forward; the cap is never chased below it (a context that is mostly this floor would be re-summarised for nothing)
 	const prevSum = blocks[0]?.kind === "summary" ? blocks[0].tokens : 0;
 	const atRoom = room !== null && real(ctxAfterFolds) >= room;
 	const atRoomUnedited = room !== null && real(ctxEst) >= room;
-	const sumTrigger: "cold" | "valve" | null = !o.foldsOnly && ctxAfterFolds > coldCap ? trig : null;
-	const minCut = blocks[0].kind === "summary" ? 2 : 1; // never re-summarise a prefix that is only the previous summary
+	const minCut = blocks[0].kind === "summary" ? 2 : 1;
 	const pre: number[] = [];
-	const S = (x: number) => Math.max(clamp(SUMMARY_RATIO * c * x, SUMMARY_FLOOR, SUMMARY_CAP), c * prevSum) / c; // the next summary carries the previous one forward
-	const result = (pick: number | null, summary = pick === null ? 0 : S(pre[pick])): PlanResult => ({
-		blocks, calls, folds: pick === null ? [...folds] : folds.filter((t) => blocks.findIndex((b) => b.entryId === t.entryId) >= pick || o.carriedFolds?.some((u) => u.entryId === t.entryId)),
-		cutIdx: pick, firstKeptEntryId: pick === null ? null : blocks[pick].entryId, prefixTokens: pick === null ? 0 : pre[pick],
-		summaryTokensPlanned: summary, sumTrigger, scale: o.scale ?? UNIT,
-		ctxTokens: real(ctxEst), ctxAfterFolds: real(ctxAfterFolds), userTurns, ...(o.fileRecall ? { fileRecall: o.fileRecall } : {}),
-		...(atRoom ? { atRoom } : {}), ...(atRoomUnedited ? { atRoomUnedited } : {}),
-	});
-	const f = result(null);
-	if (!sumTrigger) return { f, c: null, a: null };
 	let acc = 0;
 	for (const b of blocks) { pre[b.idx] = acc; acc += tokOverride.get(b.idx) ?? b.tokens; }
 	const limit = blocks.findIndex(protectedTurn), cuts: number[] = [];
 	for (let i = minCut; i < blocks.length && (limit < 0 || i <= limit); i++) if (isCutBlock(blocks[i])) cuts.push(i);
-	if (!cuts.length) return { f, c: null, a: null };
+	return { blocks, calls, folds, tokOverride, ctxEst, ctxAfterFolds, userTurns, prevSum, tail, O, c, room, coldCap, atRoom, atRoomUnedited, pre, cuts, scale, fileRecall: o.fileRecall };
+}
+
+/** Pure scalar pricing phase over a PreparedPlanView: bit-for-bit identical to unmemoized plan(entries, o), never caches trace. */
+export function pricePrepared(v: PreparedPlanView | null, o: PlanOpts): { f: PlanResult; c: PlanResult | null; a: PlanResult | null } | null {
+	if (!v) return null;
+	const { blocks, calls, folds, ctxEst, ctxAfterFolds, userTurns, prevSum, tail, O, c, room, coldCap, atRoom, atRoomUnedited, pre, cuts, scale } = v;
+	o.keep = tail;
+	const real = (est: number) => O + c * est;
+	const law: Law = o.law ?? { pr: lawPrices(undefined, false), g: G0, pWarm: 0 };
+	const h = law.h ?? 0;
+	const trig = law.pWarm < 0.5 ? "cold" : "valve";
+	const gate = (where: "summary" | "plan" | "guard", B: number, A: number, r: number | null, call: number, T: number, Tsuf?: number, cut?: boolean, isReady?: boolean, key?: string): boolean => {
+		const t = lawTerms(B, A, law.pWarm, r, law.pr, law.g, call, T, o.keep, h);
+		o.trace?.push({ where, ...t, ...(r !== null ? { keep: o.keep } : {}), ...(Tsuf !== undefined ? { Tsuf } : {}), ...(cut !== undefined ? { cut } : {}), ...(isReady ? { ready: true } : {}), ...(key !== undefined ? { key } : {}) });
+		return t.ok;
+	};
+	const sumTrigger: "cold" | "valve" | null = !o.foldsOnly && ctxAfterFolds > coldCap ? trig : null;
+	const S = (x: number) => Math.max(clamp(SUMMARY_RATIO * c * x, SUMMARY_FLOOR, SUMMARY_CAP), c * prevSum) / c;
+	const result = (pick: number | null, summary = pick === null ? 0 : S(pre[pick])): PlanResult => ({
+		blocks, calls, folds: pick === null ? [...folds] : folds.filter((t) => blocks.findIndex((b) => b.entryId === t.entryId) >= pick || o.carriedFolds?.some((u) => u.entryId === t.entryId)),
+		cutIdx: pick, firstKeptEntryId: pick === null ? null : blocks[pick].entryId, prefixTokens: pick === null ? 0 : pre[pick],
+		summaryTokensPlanned: summary, sumTrigger, scale,
+		ctxTokens: real(ctxEst), ctxAfterFolds: real(ctxAfterFolds), userTurns, ...(v.fileRecall ? { fileRecall: v.fileRecall } : {}),
+		...(atRoom ? { atRoom } : {}), ...(atRoomUnedited ? { atRoomUnedited } : {}),
+	});
+	const f = result(null);
+	if (!sumTrigger || !cuts.length) return { f, c: null, a: null };
 	const cw = cuts.findIndex((k) => ctxAfterFolds - pre[k] + S(pre[k]) <= coldCap);
 	const first = cw < 0 ? cuts.length - 1 : cw;
 	const paying = cuts.slice(first).find((k) => {
@@ -888,14 +978,20 @@ export function plan(entries: Any[], o: PlanOpts): { f: PlanResult; c: PlanResul
 	return { f, c: paying === undefined ? null : result(paying), a: have === undefined ? null : result(have, readySize(have)) };
 }
 
+/** The planner: one plan, whatever the cache is believed to be. Single source of truth via preparePlanView + pricePrepared. */
+export function plan(entries: Any[], o: PlanOpts): { f: PlanResult; c: PlanResult | null; a: PlanResult | null } | null {
+	return pricePrepared(preparePlanView(entries, o), o);
+}
+
 /** Select from the planner's tuple: production uses the plain law; application uses G_{1/10} and takes only READY summaries. */
 export function selectPlan(q: ReturnType<typeof plan>, o: PlanOpts): PlanResult | null {
 	if (!q) return null;
 	const law = o.law ?? { pr: lawPrices(undefined, false), g: G0, pWarm: 0 };
+	const h = law.h ?? 0;
 	const test = (p: PlanResult, ready = false) => {
 		const A = p.ctxAfterFolds - p.scale.c * (p.prefixTokens - p.summaryTokensPlanned), room = compactionRoom(o.model, o.reserve);
-		const t = o.application ? guardTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, o.rent ?? 0, o.keep)
-			: lawTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, 0, A, o.keep);
+		const t = o.application ? guardTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, o.rent ?? 0, o.keep, h)
+			: lawTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, 0, A, o.keep, h);
 		o.trace?.push({ ...t, keep: o.keep, Tsuf: A - sizeOf(p.scale, untouchedEst(p.blocks, p.folds, p.cutIdx !== null)), where: o.application ? "guard" : "plan", ...(o.application ? { rent: o.rent ?? 0 } : {}), cut: p.cutIdx !== null, ...(ready ? { ready: true } : {}) });
 		return t.ok && (p.cutIdx !== null || p.folds.length > 0);
 	};

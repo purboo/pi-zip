@@ -680,6 +680,32 @@ describe("calibrate: the request behind a response (compactions, who carried whi
 		expect(calibrate(legit, undefined, asBranch(legit), "p/m").oSource).toBe("first");
 	});
 
+	test("M7 Theil-Sen + 2-step Huber calibration resists an outlier response that breaks OLS", () => {
+		const T = Date.parse("2026-12-06T00:00:00Z");
+		const sysMsg = SYS("s0", "x".repeat(100_000)).messages[0];
+		const sumText = "s".repeat(40_000);
+		const comp = { sourceEntry: { id: "cmp", type: "compaction", timestamp: new Date(T).toISOString(), summary: sumText, systemMessage: sysMsg, details: { by: "pi-zip" } }, messages: [sysMsg, { role: "compactionSummary", summary: sumText, tokensBefore: 0, timestamp: T }] };
+		const e = [
+			comp,
+			at(U("u1", "s1"), T + 1_000), at(A("a1", ["c1"]), T + 2_000), R("r1", "c1", 20_000),
+			at(U("u2", "s2"), T + 3_000), at(A("a2", ["c2"]), T + 4_000), R("r2", "c2", 24_000),
+			at(U("u3", "s3"), T + 5_000), at(A("a3", ["c3"]), T + 6_000), R("r3", "c3", 28_000),
+			at(U("u4", "s4"), T + 7_000), at(A("a4", ["c4"]), T + 8_000), R("r4", "c4", 32_000),
+			at(U("u5", "s5"), T + 9_000), at(A("a5", ["c5"]), T + 10_000), R("r5", "c5", 36_000),
+			at(U("u6", "s6"), T + 11_000), at(A("a6"), T + 12_000),
+		];
+		provider(e, 30_000, 1.2, ["a1", "a2", "a3", "a4", "a5", "a6"], () => 0);
+		// Corrupt response a3 with a +60K usage spike outlier (breaks OLS R^2 < 0.9, but Theil-Sen + Huber recovers true O=30K!)
+		const a3 = e.find((x) => x.sourceEntry.id === "a3")!.sourceEntry.message;
+		a3.usage.input += 60_000;
+		as(e, ["a1", "a2", "a3", "a4", "a5", "a6"], "p", "ts-model");
+		const branch = [comp.sourceEntry, ...e.slice(1).map((x) => x.sourceEntry)];
+		const cal = calibrate(e, undefined, branch, "p/ts-model");
+		expect(cal.oSource).toBe("affine");
+		expect(Math.abs(cal.O - 30_000)).toBeLessThan(1_000);
+		expect(Math.abs(cal.c - 1.2)).toBeLessThan(0.05);
+	});
+
 	const as = (e: Any[], ids: string[], provider: string, model: string) => {
 		for (const x of e) if (ids.includes(x.sourceEntry.id)) Object.assign(x.sourceEntry.message, { provider, model });
 		return e;

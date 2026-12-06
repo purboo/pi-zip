@@ -5,11 +5,11 @@ import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cacheActivity, lastMessageMs, lastPrompt, modelKey, payloadRetention, refused, systemPrefixDrift, ttlFor, type ColdInfo } from "./cache.ts";
-import { agentDir, callLatencyQ90, curve, describe, lawPrices, loadStats, MIN_EXPECT, pWarm, record, recordSessionLen, recordSysKill, sample, statsPath, sysKillRate, writeJsonAtomic, GAP_EDGES, type Entry } from "./learn.ts";
+import { agentDir, callLatencyQ90, curve, describe, hazardRate, lawPrices, loadStats, MIN_EXPECT, pWarm, record, recordSessionLen, recordSysKill, sample, statsPath, sysKillRate, writeJsonAtomic, GAP_EDGES, type Entry } from "./learn.ts";
 import { repairPayload } from "./guard.ts";
 import { candidateOf, decideEdits, checkEdits, clock, decideRun, inRunClock, requestBranch, want, decideTurnEnd, grow, headOf, planOpts, readyOf, rentOf, runPlanOf, scaleOf, unusedOf, valvePlanOf, SUMMARY_CUSTOM, type Artifact, type Avail, type Env, type Learned } from "./core.ts";
 import { fmtK, Stats, noticeDesc, noticeText, type NoticeAction, type NoticeData, type ZipControl } from "./notice.ts";
-import { applyPlanToMessages, buildBlocks, compactionRoom, countUserTurns, G0, keepRecentTokensFor, piCanCompact, piContextTokens, reserveTokensFor, sizeOf, wireTokensOf, UNIT, type Block, type Cut, type FoldTarget, type PlanOpts, type PlanResult, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
+import { applyPlanToMessages, buildBlocks, compactionRoom, countUserTurns, G0, keepRecentTokensFor, piCanCompact, piContextTokens, reserveTokensFor, sizeOf, wireTokensOf, UNIT, type Block, type Cut, type FoldTarget, type PlanOpts, type PlanResult, type PreparedPlanView, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
 import { handleFor, PH_MARK, RECALL_TOOL } from "./placeholder.ts";
 import { branchOutputs, recalledHandlesFromBranch, resolveHandlesInBranch } from "./recall.ts";
 import { cleanupRecall, commandNamesRecall, fileRecallFor, materialize, parseRecallPath, recallRoot, recallRootShown, rewriteCommand, sidDir, type FileRecall } from "./recallfile.ts";
@@ -389,10 +389,11 @@ export class Zip implements ZipControl {
 		const rereadOnly = this.recallMode === "reread" || (this.recallMode === "file" && !fileRecall);
 		return { model: ctx?.model, cwd: (ctx?.cwd as string) ?? process.cwd(), sys: this.sysInfo(ctx), reserve: this.reserve(ctx), recalled: this.recalled, steerIds: this.steerIds, rereadOnly, ...(fileRecall ? { fileRecall } : {}) };
 	}
-	/** Λ for the model of `ctx` (core.ts Learned): its learned entry once loaded (loadEnt), its tier, growth and the session facts. */
+	/** Λ for the model of `ctx` (core.ts Learned): its learned entry once loaded (loadEnt), its tier, growth, finite-horizon hazard h and session facts. */
 	private lam(ctx: Any): Learned {
 		const m = ctx?.model ?? this.model;
-		return { model: m, ent: this.entKey === modelKey(m) ? this.ent : undefined, tier: this.tier(m), g: this.g, justEdited: this.justEdited };
+		const h = hazardRate(loadStats(), ctx?.mode === "tui" ? "tui" : "non-tui");
+		return { model: m, ent: this.entKey === modelKey(m) ? this.ent : undefined, tier: this.tier(m), g: this.g, justEdited: this.justEdited, ...(h > 0 ? { h } : {}) };
 	}
 
 	/** Plan options at P(warm) `pWarm`, after a pause or not, with the token scale read from the branch (core.ts planOpts). */
@@ -1338,12 +1339,13 @@ export class Zip implements ZipControl {
 			if (this.bg && (this.bg.head !== headOf(branch) || !(candidate ? candidate.blocks.some((b) => b.entryId === this.bg!.key) : view.some((e: Any) => e.sourceEntry?.id === this.bg!.key)))) this.discardBg("replaced");
 			const outer = this.frozen;
 			this.frozen = { branch: this.branch(ctx), scales: new Map() }; // read after a discard above, which may have appended its record
+			const memo = new Map<string, PreparedPlanView | null>(); // call-stack-local only (Landmine 7: never stored on Zip instance)
 			let w: ReturnType<typeof want>;
 			try {
 				w = want({ at: decision ? "decision" : at, now, lastTouch: Math.max(this.lastReqMs, lastMessageMs(branch)), ttlMs, avail: this.avail(branch), candidate,
 					survival: (g) => process.env.PI_ZIP_TTL_SECS ? (g <= ttlMs / 1000 ? 1 : 0) : pWarm(this.ent, g, ttlMs / 1000).p,
 					plan: (p, pause, have) => {
-						return candidateOf(view, (cutAt, foldsOnly, ready) => this.opts(ctx, true, view, p, pause, cutAt, foldsOnly, ready), have, "want").r.p;
+						return candidateOf(view, (cutAt, foldsOnly, ready) => this.opts(ctx, true, view, p, pause, cutAt, foldsOnly, ready), have, "want", false, memo).r.p;
 					}, latency: (p) => this.ent?.call ? this.ent.call.ms * p.scale.c * p.prefixTokens / this.ent.call.tokens : 0,
 				});
 			} finally {

@@ -48,15 +48,30 @@ pub struct Terms {
     pub gain: f64,
 }
 
-/// plan.ts lawTerms, line for line (`!(a < b)` as in the TypeScript: a NaN size refuses).
+pub const HAZARD_CAP: f64 = 0.05;
+
+/// Lean 4 T2_vii_hazard_exact closed-form finite-horizon read-savings integral psi(D, g, h).
+/// Matches plan.ts `hazardIntegral` bit for bit: exact D^2/(2g) at h = 0, 2nd-order Taylor for u < 1e-5, (g/h^2)*(u + exp_m1(-u)) otherwise.
+pub fn hazard_integral(d: f64, g: f64, h: f64) -> f64 {
+    let gg = g.max(1.0);
+    let hh = if h.is_finite() && h > 0.0 { h.min(HAZARD_CAP) } else { 0.0 };
+    if hh == 0.0 {
+        return (d * d) / (2.0 * gg);
+    }
+    let u = (hh * d) / gg;
+    if u < 1e-5 {
+        return ((d * d) / (2.0 * gg)) * (1.0 - u / 3.0 + (u * u) / 12.0);
+    }
+    (gg / (hh * hh)) * (u + (-u).exp_m1())
+}
+
+/// plan.ts lawTerms with finite-horizon hazard h (default 0 via `law()`).
 #[allow(clippy::too_many_arguments, clippy::neg_cmp_op_on_partial_ord)]
-pub fn law(b: f64, a: f64, p: f64, room: Option<f64>, pr: Option<Prices>, g: f64, call: f64, t: f64) -> Terms {
+pub fn law_h(b: f64, a: f64, p: f64, room: Option<f64>, pr: Option<Prices>, g: f64, call: f64, t: f64, h: f64) -> Terms {
     let none = Terms { ok: false, k: f64::NAN, eta: 0.0, gain: f64::NAN };
     if !(a < b) {
         return none;
     }
-    // no prices: nothing is allowed (since 0.4.0 the planner always has prices: the class ratios, the explicit ones before the class
-    // is learned; the legacy rule is gone)
     let Some(pr) = pr.filter(|pr| pr.r > 0.0) else {
         return none;
     };
@@ -70,8 +85,14 @@ pub fn law(b: f64, a: f64, p: f64, room: Option<f64>, pr: Option<Prices>, g: f64
             eta = if x > s { (pr.w * x + pr.out * s + (pr.w - pr.r) * (b - x + s)) / (x - s) } else { 0.0 };
         }
     }
-    let gain = (pr.r * d * d) / (2.0 * g.max(1.0)) + eta * d;
+    let gain = pr.r * hazard_integral(d, g, h) + eta * d;
     Terms { ok: k <= 0.0 || gain >= k, k, eta, gain }
+}
+
+/// plan.ts lawTerms, line for line (`!(a < b)` as in the TypeScript: a NaN size refuses).
+#[allow(clippy::too_many_arguments, clippy::neg_cmp_op_on_partial_ord)]
+pub fn law(b: f64, a: f64, p: f64, room: Option<f64>, pr: Option<Prices>, g: f64, call: f64, t: f64) -> Terms {
+    law_h(b, a, p, room, pr, g, call, t, 0.0)
 }
 
 pub fn with_tail(mut t: Terms, b: f64, a: f64, room: Option<f64>, pr: Prices, keep: Option<f64>) -> Terms {
