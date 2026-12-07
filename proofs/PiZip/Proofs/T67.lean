@@ -37,7 +37,7 @@ theorem T6_ii_topkis_mp_proof : T6_ii_topkis_mp := by
   linarith
 
 theorem T6_iii_quantum_floor_proof : T6_iii_quantum_floor := by
-  intro r w P D A U U_q call gain hrw hP _hUq hUqU _hUA hpay
+  intro r w P _D A U U_q _call gain hrw hP _hUq hUqU _hUA hpay
   unfold rewriteK at hpay ⊢
   have hwr : 0 ≤ w - r := sub_nonneg.mpr hrw
   have hUdiff : 0 ≤ U - U_q := sub_nonneg.mpr hUqU

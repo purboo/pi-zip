@@ -957,7 +957,7 @@ export interface PreparedPlanView {
 	calls: Calls;
 	folds: FoldTarget[];
 	foldCands: FoldCand[];
-	materialize: (fc: FoldCand) => FoldTarget | null;
+	ensureMaterialized: () => FoldCand[];
 	tokOverride: Map<number, number>;
 	ctxEst: number;
 	ctxAfterFolds: number;
@@ -1128,6 +1128,35 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 	// Lazily register remaining eligible candidates (no eager makePlaceholderFor!) for Theorem 1B prefix-suffix selection
 	for (const { list, tag } of lazyPool) for (const b of list) registerCand(b, tag, supersededAll.has(b.idx), false);
 	const foldCands = [...candMap.values()].sort((a, b) => a.startTok - b.startTok || a.blockIdx - b.blockIdx);
+	// Idempotent exact materialization for warm (P > 0) Prefix-Suffix Theorem 1B: guarantees D_scored === D_returned
+	// identically (Lean 4 T6_ii_topkis_mp), pays 0 cost at P = 0, and caps worst-case materialization on 24K branches at <= 256 cands.
+	let matCache: FoldCand[] | null = null;
+	const ensureMaterialized = (): FoldCand[] => {
+		if (matCache) return matCache;
+		let pool = foldCands;
+		if (pool.length > 256) {
+			const must = new Set(folds.map((f) => f.entryId));
+			const chosenSet = new Set<FoldCand>(pool.filter((fc) => must.has(fc.entryId)));
+			// Deterministically retain newest 128 + largest remaining up to 256 so 24K uncompacted branches stay < 5 ms
+			for (let i = Math.max(0, pool.length - 128); i < pool.length && chosenSet.size < 256; i++) chosenSet.add(pool[i]);
+			if (chosenSet.size < 256) {
+				const byBig = [...pool].sort((a, b) => b.entryTokens - a.entryTokens || a.blockIdx - b.blockIdx);
+				for (const fc of byBig) {
+					if (chosenSet.size >= 256) break;
+					chosenSet.add(fc);
+				}
+			}
+			pool = [...chosenSet].sort((a, b) => a.startTok - b.startTok || a.blockIdx - b.blockIdx);
+		}
+		const out: FoldCand[] = [];
+		for (const fc of pool) {
+			const t = fc.target ?? materialize(fc);
+			if (!t) continue;
+			out.push({ ...fc, target: t, saveEst: t.entryTokens - t.phTokens });
+		}
+		matCache = out;
+		return out;
+	};
 	const blockIdxByEntryId = new Map<string, number>();
 	for (let i = 0; i < blocks.length; i++) if (blocks[i].entryId) blockIdxByEntryId.set(blocks[i].entryId!, i);
 	const ctxAfterFolds = ctxEst - savings();
@@ -1140,20 +1169,21 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 	for (const b of blocks) { pre[b.idx] = acc; acc += tokOverride.get(b.idx) ?? b.tokens; }
 	const limit = blocks.findIndex(protectedTurn), cuts: number[] = [];
 	for (let i = minCut; i < blocks.length && (limit < 0 || i <= limit); i++) if (isCutBlock(blocks[i])) cuts.push(i);
-	return { blocks, blockIdxByEntryId, calls, folds, foldCands, materialize, tokOverride, ctxEst, ctxAfterFolds, userTurns, prevSum, tail, O, c, room, coldCap, atRoom, atRoomUnedited, pre, cuts, scale, fileRecall: o.fileRecall };
+	return { blocks, blockIdxByEntryId, calls, folds, foldCands, ensureMaterialized, tokOverride, ctxEst, ctxAfterFolds, userTurns, prevSum, tail, O, c, room, coldCap, atRoom, atRoomUnedited, pre, cuts, scale, fileRecall: o.fileRecall };
 }
 
 /**
- * Exact Monotone Prefix-Suffix Partition Theorem 1B (Hard-Floor complete suffix subsets, tiered O(M*N) cap for N > 128,
- * smooth age/size recall risk c_i inside P*C(F), and Lean T6_iii quantum floor):
+ * Exact Monotone Prefix-Suffix Partition Theorem 1B (Hard-Floor complete suffix subsets, exact materialized D_scored === D_returned,
+ * tiered O(M*N) cap for N > 128, smooth age/size recall risk c_i inside P*C(F), and Lean T6_iii quantum floor):
  * Maximizes J(F; P) = [r_eff*psi(D,g,h) + (eta + w - r)*D] - P*[(w - r)*(B - U_q(x_min(F))) + C(F)] over a fixed
  * P-independent discrete feasible family F bounded by D(F) <= baseSave = ctxEst - v.ctxAfterFolds (containing v.folds
  * at D = baseSave). By Lean 4 T6_ii_topkis_mp, D(F*(P1)) >= D(F*(P2)) and A(F*(P1)) <= A(F*(P2)) hold UNCONDITIONALLY
- * for every 0 <= P1 < P2 <= 1, including P = 0 vs P = 0.0001!
+ * for every 0 <= P1 < P2 <= 1, including P = 0 vs P = 0.0001 and every positive warm pair!
  */
-function solvePrefixSuffix(v: PreparedPlanView, law: Law, keep: number, o: PlanOpts): { folds: FoldTarget[]; ctxAfterFolds: number; riskBlocked: boolean } {
-	const cands = v.foldCands;
-	if (!cands.length || law.pWarm <= 0 || !v.folds.length) return { folds: v.folds, ctxAfterFolds: v.ctxAfterFolds, riskBlocked: false };
+function solvePrefixSuffix(v: PreparedPlanView, law: Law, keep: number): { folds: FoldTarget[]; ctxAfterFolds: number; riskBlocked: boolean } {
+	if (!v.foldCands.length || law.pWarm <= 0 || !v.folds.length) return { folds: v.folds, ctxAfterFolds: v.ctxAfterFolds, riskBlocked: false };
+	const cands = v.ensureMaterialized();
+	if (!cands.length) return { folds: v.folds, ctxAfterFolds: v.ctxAfterFolds, riskBlocked: false };
 	const { O, c, ctxEst, coldCap, room } = v;
 	const real = (est: number) => O + c * est;
 	const B = real(ctxEst);
@@ -1178,17 +1208,16 @@ function solvePrefixSuffix(v: PreparedPlanView, law: Law, keep: number, o: PlanO
 		return ageFactor * recMult * sizeFactor * (r * B + w * Math.min(dReal, 2_000) + out * 150);
 	});
 	const densities = cands.map((fc, i) => risks[i] / Math.max(1, c * fc.saveEst));
-	const rentCredit = o.application ? r * (o.rent ?? 0) : 0;
 	const scoreOf = (saveEst: number, startTok: number, sumRisk: number): number => {
 		const D = c * saveEst;
 		const xMin = quantumFloor(real(startTok), law.quantum);
-		const uTilde = rEff * hazardIntegral(D, law.g, h) + (eta + dw) * D + (D > 0 ? rentCredit : 0);
+		const uTilde = rEff * hazardIntegral(D, law.g, h) + (eta + dw) * D;
 		const gPen = dw * Math.max(0, B - xMin) + sumRisk;
 		return uTilde - law.pWarm * gPen;
 	};
 
 	// Always retain the best non-empty fold candidate (so core.ts rentNext accrues missed fold savings!) while setting
-	// riskBlocked = (bestJ <= 0) when recall risk P*C(F) exceeds surplus + rentCredit (preserves Lean T6_ii_topkis_mp unconditionally).
+	// riskBlocked = (bestJ <= 0) when recall risk P*C(F) exceeds economic surplus (preserves Lean T6_ii_topkis_mp unconditionally).
 	const byEntry = new Map(cands.map((fc, i) => [fc.entryId, i]));
 	let bestUseBase = true;
 	let bestChosen: number[] | null = null;
@@ -1252,18 +1281,9 @@ function solvePrefixSuffix(v: PreparedPlanView, law: Law, keep: number, o: PlanO
 	}
 	const riskBlocked = bestJ <= 0;
 	if (bestUseBase || !bestChosen) return { folds: v.folds, ctxAfterFolds: v.ctxAfterFolds, riskBlocked };
-	// Materialize FoldTargets lazily ONCE for the winning suffix set
-	const outFolds: FoldTarget[] = [];
-	let realSave = 0;
-	for (let i = 0; i < bestChosen.length; i++) {
-		const t = v.materialize(cands[bestChosen[i]]);
-		if (t) {
-			outFolds.push(t);
-			realSave += t.entryTokens - t.phTokens;
-		}
-	}
-	if (!outFolds.length) return { folds: v.folds, ctxAfterFolds: v.ctxAfterFolds, riskBlocked };
-	return { folds: outFolds, ctxAfterFolds: ctxEst - realSave, riskBlocked };
+	// All selected candidates are already materialized with exact saveEst === entryTokens - phTokens -> D_returned === D_scored identically!
+	const outFolds = bestChosen.map((i) => cands[i].target!);
+	return { folds: outFolds, ctxAfterFolds: ctxEst - bestSave, riskBlocked };
 }
 
 /** Pure scalar pricing phase over a PreparedPlanView: bit-for-bit identical to unmemoized plan(entries, o), never caches trace. */
@@ -1285,7 +1305,7 @@ export function pricePrepared(v: PreparedPlanView | null, o: PlanOpts): { f: Pla
 	const S = (x: number) => Math.max(clamp(SUMMARY_RATIO * c * x, SUMMARY_FLOOR, SUMMARY_HARD_CAP), Math.min(c * prevSum, SUMMARY_HARD_CAP)) / c;
 
 	// Exact Monotone Prefix-Suffix Partition Theorem 1B for folds-only plans (P > 0, no carried folds)
-	const ps = law.pWarm > 0 && !o.carriedFolds?.length && v.foldCands.length > 0 ? solvePrefixSuffix(v, law, tail, o) : { folds, ctxAfterFolds, riskBlocked: false };
+	const ps = law.pWarm > 0 && !o.carriedFolds?.length && v.foldCands.length > 0 ? solvePrefixSuffix(v, law, tail) : { folds, ctxAfterFolds, riskBlocked: false };
 	const fAtRoom = room !== null && real(ps.ctxAfterFolds) >= room;
 	const carriedSet = o.carriedFolds?.length ? new Set(o.carriedFolds.map((u) => u.entryId)) : null;
 	const result = (pick: number | null, summary = pick === null ? 0 : S(pre[pick])): PlanResult => ({

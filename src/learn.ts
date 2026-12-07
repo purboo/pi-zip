@@ -287,6 +287,7 @@ function applyEvent(f: StatsFile, meta: StatsMeta, ev: WalEvent): boolean {
 		}
 		dirty = true;
 	}
+	const hadCls = !!e.cls;
 	if (ev.ex === 1 && e.cls !== "explicit") (e.cls = "explicit"), (dirty = true);
 	else if (!e.cls && fin(ev.tot) && ev.tot >= 2048) (e.cls = "automatic"), (dirty = true);
 	if (ev.sk === 0 || ev.sk === 1) {
@@ -380,7 +381,8 @@ function applyEvent(f: StatsFile, meta: StatsMeta, ev: WalEvent): boolean {
 		bm.lastTs = Math.max(bm.lastTs, ev.ts);
 		dirty = true;
 	}
-	if (dirty) {
+	const shouldGc = dirty && (!hadCls || ev.ex === 1 || (typeof ev.b === "number" && ev.b >= 0) || Array.isArray(ev.call));
+	if (shouldGc) {
 		for (const [k, x] of Object.entries(f.models)) {
 			if (k !== key && !(x.n > 0) && x.cls !== "explicit" && !x.call && !meta.sysKill[k] && !meta.priceRatio[k] && !meta.burst[k] && !meta.quantum[k]) delete f.models[k];
 		}

@@ -519,7 +519,7 @@ fn mp_prefix_suffix_monotone_sign() {
         "say 100",
     ]);
     // Mutating solvePrefixSuffix to run ONLY at P < 0.5 (returning full v.folds at P >= 0.5) makes P = 0.75 remove more than P = 0.25, breaching MP!
-    caught("mp-ps-sign", "plan.ts", "if (!cands.length || law.pWarm <= 0 || !v.folds.length)", "if (!cands.length || law.pWarm <= 0 || law.pWarm >= 0.5 || !v.folds.length)", "MP", &t);
+    caught("mp-ps-sign", "plan.ts", "if (!v.foldCands.length || law.pWarm <= 0 || !v.folds.length)", "if (!v.foldCands.length || law.pWarm <= 0 || law.pWarm >= 0.5 || !v.folds.length)", "MP", &t);
 }
 
 /// v0.6: selectPlan & solvePrefixSuffix must price warm folds with real Tsuf >= A - U_q (never 0) so A2 catches overly optimistic warm folds.

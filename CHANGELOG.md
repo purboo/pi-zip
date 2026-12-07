@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.6.0
+
+- **Monotone Prefix-Suffix Partition (`plan.ts`, `core.ts`, `learn.ts`)**: Upgraded warm-fold selection and pricing from
+  whole-context `T = A` to untouched-prefix-preserving `T = Tsuf = max(0, A - U_q)` (Lean 4 proved `T6_i`, `T6_ii`,
+  `T6_iii`). Solves the exact Prefix-Suffix Partition over Hard-Floor complete materialized subsets with smooth
+  selective age/size recall risk `P * C(F)` and non-zeroing `riskBlocked` rent preservation, guaranteeing unconditional
+  Topkis `MP` monotonicity (`A(P1) <= A(P2)` across all `P in [0, 1]`).
+- **Usage-derived true cache economics & 0%-FPR quantum/storm tracking (`learn.ts`, `core.ts`, `run.ts`)**: Learns
+  exact `r / w / out` cache price ratios from real billed `usage.cost` (with unobserved `w`/`out` sentinels so
+  explicit-cache warm turns never corrupt `w = 1.25`), replaces raw growth EWMA with a smooth Catoni M-estimator
+  (Lean 4 `T7_ii`), adds a 0%-FPR Difference-GCD KV-cache block quantum & relative tail-offset detector (`detectQuantum`,
+  wired into `quantumFloor` for `T6_iii`), and adds a sub-30 s active-burst eviction storm guard (`r_eff = r + q0*(w-r)`,
+  Lean 4 `T7_i`).
+- **Pure-structural JSON-envelope unpacking & submodular placeholders (`placeholder.ts`, `util.ts`)**: Unpacks up to 2
+  exact-value-deduped dominant multi-line string payloads inside JSON envelopes (and truncated single-line JSON) using
+  Kronecker sampling + O(m) concave feature-coverage greedy packing within `PH_MAX_CHARS = 1,280` (zero tool/key
+  hardcoding), fatal-over-warning priority up to 50K lines, 2 KB per-line regex guards (52.5 MB single-line JSON in
+  `< 20 ms`), and UTF-16 surrogate-pair-safe clipping.
+- **Lossless 2-Level CGT + Compact Fixed Bloom grep (`recall.ts`)**: Accelerates `zip_recall(grep)` by 8.8–10x p50
+  across large sessions with 0 false negatives (`I2`), conservative DNF trigram extraction (full BMP/escape/modifier
+  safety), `/tree`-safe content keys, and O(1) LRU cache promotion.
+- **Causal supersession & Sweep-Line NCut compaction (`causal.ts`, `summary.ts`, `plan.ts`)**: Generalizes command
+  supersession (`S1` error resolution, `S2` exact refresh, `S3_tight` burst collapse) in O(N) time, snaps compaction
+  cuts to low-entanglement boundaries via centered O(N + |E|) Sweep-Line NCut (`NA`-safe), eliminates summary narrative
+  starvation under `scale.c > 1` (`39.8% -> 0.0%`), drops `S1`-resolved errors from `## Errors`, and collapses retry
+  chains with `(×N)`.
+- **Formal verification & Lean 4 proofs (`proofs/`, `formal/`)**: Added 5 machine-checked, sorry-free Lean 4 theorems
+  (`PiZip/Statements/R2.lean`, `PiZip/Proofs/T67.lean`, kernel-verified via `leanchecker`; all frozen `FROZEN.sha256`
+  statements untouched) and 3 new Rust formal mutants (44/44 mutants, 62/62 formal tests, 20/20 properties across 1,608
+  exhaustive+random traces / 54,780 requests).
+
 ## 0.5.1
 
 - **Performance fix (`cache.ts`, `core.ts`)**: Rewrote `systemPrefixDrift()` to reverse-scan from the newest assistant

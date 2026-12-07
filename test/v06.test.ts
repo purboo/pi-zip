@@ -7,7 +7,7 @@ import { normalizeCallArgs, selectSemanticCut, supersededIndices } from "../src/
 import { grow, lawOf } from "../src/core.ts";
 import { burstEvictRate, cacheQuantumOf, detectQuantum, extractPriceRatio, lawPrices, loadStats, priceRatioOf, record } from "../src/learn.ts";
 import { clipMid, handleFor, makePlaceholder, PH_MAX_CHARS } from "../src/placeholder.ts";
-import { buildBlocks, lawTerms, plan, planContext, quantumFloor, toolCallIndex } from "../src/plan.ts";
+import { buildBlocks, lawTerms, plan, planContext, quantumFloor, selectPlan, toolCallIndex } from "../src/plan.ts";
 import { extractRegexDnfTrigrams, grepMatcher, searchOutputs } from "../src/recall.ts";
 import { buildCut, parseSummary, skeleton } from "../src/summary.ts";
 import { clip, safeSlice } from "../src/util.ts";
@@ -200,6 +200,63 @@ describe("v0.6 P3 & P4: causal supersession (S1/S2/S3_tight), Sweep-Line NCut, P
 		expect(quantumFloor(15_000, { q: 128, tailOff: 0 })).toBe(14_976);
 		expect(quantumFloor(15_000, { q: 1, tailOff: 2049 })).toBe(12_951);
 	});
+
+	test("Round-5 P0-NEW regression: exact materialized Prefix-Suffix preserves MP on mixed dense/repetitive outputs across P=0->0.01 and P=0.01->0.015", () => {
+		const dense = Array.from({ length: 300 }, (_, l) => `line_${l} key_${l}=val_${l * 97} ID-${l}-XYZ hash=${(((l + 1) * 2654435761) >>> 0).toString(16)} payload_seg`).join("\n");
+		const rep = "ok\n".repeat(Math.floor((dense.length - 120) / 3));
+		const entries1 = [
+			U("u0", "start"), A("a1", [{ id: "c1", name: "bash", arguments: { command: "dense_cmd" } }]), R("r1", "c1", "bash", dense),
+			A("z1", [], "prose ".repeat(22_000)),
+			U("u2", "t2"), A("a2", [{ id: "c2", name: "bash", arguments: { command: "rep_cmd" } }]), R("r2", "c2", "bash", rep), A("z2", [], "ok"),
+			U("u3", "t3"), A("a3", [], "ok"), U("u4", "t4"), A("a4", [], "ok"), U("u5", "now"),
+		];
+		const pr = lawPrices("explicit", false);
+		const ps = [0, 0.0001, 0.005, 0.01, 0.015, 0.05, 0.25, 0.51, 1.0];
+		let prevPlanA = -Infinity, prevSelA = -Infinity;
+		for (const pWarm of ps) {
+			const o: any = { cwd: ".", promptPending: false, coldCap: 40_000, model: { contextWindow: 1_000_000 }, foldsOnly: true, law: { pr, g: 2_500, pWarm } };
+			const q = plan(entries1, o)!;
+			const planA = q.f.ctxAfterFolds;
+			const selA = selectPlan(q, o)?.ctxAfterFolds ?? q.f.ctxTokens;
+			expect(planA).toBeGreaterThanOrEqual(prevPlanA - 1e-6);
+			expect(selA).toBeGreaterThanOrEqual(prevSelA - 1e-6);
+			prevPlanA = planA;
+			prevSelA = selA;
+		}
+		// Counterexample 2: multi-block superseded dense + repetitive outputs (0.005 -> 0.01 -> 0.015)
+		const d180 = Array.from({ length: 180 }, (_, l) => `line_${l} key_${l}=val_${l * 97} ID-${l}-XYZ hash=${(((l + 1) * 2654435761) >>> 0).toString(16)} payload_seg`).join("\n");
+		const d500 = Array.from({ length: 500 }, (_, l) => `line_${l} key_${l}=val_${l * 97} ID-${l}-XYZ hash=${(((l + 1) * 2654435761) >>> 0).toString(16)} payload_seg`).join("\n");
+		const r180 = "ok\n".repeat(Math.floor((d180.length - 120) / 3));
+		const entries2 = [
+			U("u0", "start"), A("a1", [{ id: "c1", name: "bash", arguments: { command: "s1_cmd" } }]), R("r1", "c1", "bash", d500),
+			A("a1b", [{ id: "c1b", name: "bash", arguments: { command: "s1_cmd" } }]), R("r1b", "c1b", "bash", "ok"),
+			A("z1", [], "prose ".repeat(14_000)),
+			U("u2", "t2"),
+			A("a2a", [{ id: "c2a", name: "bash", arguments: { command: "s2a_cmd" } }]), R("r2a", "c2a", "bash", d180),
+			A("a2a2", [{ id: "c2a2", name: "bash", arguments: { command: "s2a_cmd" } }]), R("r2a2", "c2a2", "bash", "ok"),
+			A("a2b", [{ id: "c2b", name: "bash", arguments: { command: "s2b_cmd" } }]), R("r2b", "c2b", "bash", d180),
+			A("a2b2", [{ id: "c2b2", name: "bash", arguments: { command: "s2b_cmd" } }]), R("r2b2", "c2b2", "bash", "ok"),
+			A("z2", [], "prose ".repeat(2_000)),
+			U("u3", "t3"),
+			A("a3a", [{ id: "c3a", name: "bash", arguments: { command: "s3a_cmd" } }]), R("r3a", "c3a", "bash", r180),
+			A("a3a2", [{ id: "c3a2", name: "bash", arguments: { command: "s3a_cmd" } }]), R("r3a2", "c3a2", "bash", "ok"),
+			A("a3b", [{ id: "c3b", name: "bash", arguments: { command: "s3b_cmd" } }]), R("r3b", "c3b", "bash", r180),
+			A("a3b2", [{ id: "c3b2", name: "bash", arguments: { command: "s3b_cmd" } }]), R("r3b2", "c3b2", "bash", "ok"),
+			A("z3", [], "ok"), U("u4", "t4"), A("a4", [], "ok"), U("u5", "t5"), A("a5", [], "ok"), U("u6", "now"),
+		];
+		prevPlanA = -Infinity;
+		prevSelA = -Infinity;
+		for (const pWarm of ps) {
+			const o: any = { cwd: ".", promptPending: false, coldCap: 38_000, model: { contextWindow: 1_000_000 }, foldsOnly: true, law: { pr, g: 2_500, pWarm } };
+			const q = plan(entries2, o)!;
+			const planA = q.f.ctxAfterFolds;
+			const selA = selectPlan(q, o)?.ctxAfterFolds ?? q.f.ctxTokens;
+			expect(planA).toBeGreaterThanOrEqual(prevPlanA - 1e-6);
+			expect(selA).toBeGreaterThanOrEqual(prevSelA - 1e-6);
+			prevPlanA = planA;
+			prevSelA = selA;
+		}
+	});
 });
 
 describe("v0.6 P5 & P6: summary narrative unstarvation, usage-derived true kappa, 0-FPR quantum & storm guard", () => {
@@ -294,6 +351,10 @@ describe("v0.6 P5 & P6: summary narrative unstarvation, usage-derived true kappa
 			expect(storm.phi).toBeGreaterThan(calm.phi);
 			expect(grow(2_500, [2_500, 2_500], 500_000).g).toBeLessThan(6_000);
 			expect(lawOf([], { model: { provider: "p", id: "gem" }, ent: st.models["p/gem"], g: 2_500, justEdited: false, priceRatio: pr, burstQ0: 0.20, quantum: { q: 1, tailOff: 2049 } }, 1).quantum?.tailOff).toBe(2049);
+			// Round-5 RD regression: recording events on model A must NEVER GC model B's learned "automatic" class (even when n === 0)
+			record("p/auto_other", { explicit: false, total: 10_000 }, path);
+			record("p/gem", { explicit: false, total: 50_000, burstAlive: true }, path);
+			expect(loadStats(path).models["p/auto_other"]?.cls).toBe("automatic");
 		} finally {
 			rmSync(path, { force: true });
 			rmSync(walDir, { recursive: true, force: true });
