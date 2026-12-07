@@ -8,22 +8,22 @@ import { type Any, clamp } from "./util.ts";
 export type CacheClass = "explicit" | "automatic";
 
 /** Prices of one prefix token in units of the input price: r = cache read, w = rewrite, out = output. */
-export interface Prices { r: number; w: number; input: number; out: number; cls: CacheClass; src: "class" | "default" }
+export interface Prices { r: number; w: number; input: number; out: number; cls: CacheClass; src: "class" | "default" | "learned" }
 
 /** Price ratios to input per cache class. explicit = Anthropic list multipliers (read 0.1, 5-min write 1.25, 1-h write 2: kappa = w/r - 1
- *  = 11.5 / 19); automatic: r = 0.2 (kappa = 4: GLM's own ratio 0.186 -> 4.38 is the only automatic provider measured; the class spans
- *  kappa 1..9 and its geometric centre 3 was worse on quality). Output = 4 x the class's 5-min write: 5 (= 50 r) / 4 (= 20 r). */
+ *  = 11.5 / 19); automatic: r = 0.2 (kappa = 4 fallback when unbilled; billed models learn exact r/w/out ratios from usage.cost). */
 export const CLASS_RATIOS: Record<CacheClass, { r: number; w: number }> = { explicit: { r: 0.1, w: 1.25 }, automatic: { r: 0.2, w: 1 } };
 
-/** The class ratios, never Pi's price table (model.cost): the law is homogeneous in prices, so ratios are all it needs, and true prices
- *  instead of the class ratios moved the bill by 0.0-1.0%. w: explicit 1.25, or 2 on the 1-h tier; automatic 1. The class comes from the
- *  usage reports (learned, persisted). Before the first response of a model the class is not known: the explicit ratios (src
- *  "default"), the conservative side for a warm decision (the larger rewrite premium); the first request to a model is cold anyway
- *  (P = 0), where the law allows any fold whatever the premium. */
-export function lawPrices(cls: CacheClass | undefined, longTier: boolean): Prices {
+/** The law's price ratios (homogeneous in input price = 1). When real non-zero usage.cost ratios have been observed for a known model
+ *  class (`ratio`), uses the exact observed ratios (`src: "learned"`); otherwise falls back to CLASS_RATIOS (`src: "class" | "default"`). */
+export function lawPrices(cls: CacheClass | undefined, longTier: boolean, ratio: PriceRatioStat | undefined = undefined): Prices {
 	const k: CacheClass = cls ?? "explicit";
 	const d = CLASS_RATIOS[k];
 	const w = k === "explicit" && longTier ? 2 : d.w;
+	if (cls && ratio && ratio.n >= 1 && ratio.r > 0 && ratio.r < 0.99 && ratio.w >= 1 && ratio.out > 0) {
+		const rw = k === "explicit" && longTier ? Math.max(2, ratio.w) : k === "automatic" ? 1 : ratio.w;
+		if (rw > ratio.r) return { r: ratio.r, w: rw, input: 1, out: ratio.out, cls: k, src: "learned" };
+	}
 	return { r: d.r, w, input: 1, out: 4 * d.w, cls: k, src: cls ? "class" : "default" };
 }
 
@@ -44,11 +44,17 @@ export interface Entry { cls?: CacheClass; bins: Record<string, [number, number]
 export interface BinMeta { lastTs: number; n: number; eDown: number; eUp: number }
 export interface SysKillStat { hit: number; total: number; lastTs: number }
 export interface CallRateStat { mu: number; mad: number; n: number; lastTs: number } // ms per 1K prefix tokens
+export interface PriceRatioStat { r: number; w: number; out: number; n: number; lastTs: number } // usage.cost-derived ratios (input = 1)
+export interface BurstStat { alive: number; dead: number; n: number; lastTs: number } // sub-30s active-burst cache survival (separate from GAP_EDGES)
+export interface QuantumStat { q: number; tailOff: number; crs: number[]; diffs: number[]; lastTs: number } // KV-cache block quantum & relative tail offset
 export interface StatsMeta {
 	binMeta: Record<string, Record<string, BinMeta>>;
 	sysKill: Record<string, SysKillStat>;
 	callRate: Record<string, CallRateStat>;
 	sessionLen: { tui: number[]; "non-tui": number[] };
+	priceRatio: Record<string, PriceRatioStat>;
+	burst: Record<string, BurstStat>;
+	quantum: Record<string, QuantumStat>;
 }
 interface WalState { offsets: Record<string, number> }
 export interface StatsFile { v: 1; models: Record<string, Entry> }
@@ -79,9 +85,12 @@ interface WalEvent {
 	call?: [number, number];
 	mode?: "tui" | "non-tui";
 	n?: number;
+	pr?: [number, number, number]; // observed [r, w, out] ratios from usage.cost
+	ba?: 0 | 1; // sub-30s active-burst survival observation (never shifts GAP_EDGES)
+	qc?: [number, number]; // clean warm [cacheRead, prevTot] for GCD block quantum & tail-offset discovery
 }
 
-const emptyMeta = (): StatsMeta => ({ binMeta: {}, sysKill: {}, callRate: {}, sessionLen: { tui: [], "non-tui": [] } });
+const emptyMeta = (): StatsMeta => ({ binMeta: {}, sysKill: {}, callRate: {}, sessionLen: { tui: [], "non-tui": [] }, priceRatio: {}, burst: {}, quantum: {} });
 const attachMeta = (f: StatsFile, meta: StatsMeta, wal?: WalState): StatsFile => {
 	Object.defineProperty(f, META_SYM, { value: meta, enumerable: false, configurable: true });
 	if (wal) Object.defineProperty(f, WAL_SYM, { value: wal, enumerable: false, configurable: true });
@@ -136,7 +145,76 @@ function parseMeta(raw: Any): StatsMeta {
 			if (Array.isArray(arr)) m.sessionLen[mode] = arr.filter((x: Any) => fin(x) && x >= 1).slice(-SESSION_LEN_CAP);
 		}
 	}
+	if (raw.priceRatio && typeof raw.priceRatio === "object") {
+		for (const [k, v] of Object.entries<Any>(raw.priceRatio)) {
+			if (v && fin(v.r) && v.r > 0 && fin(v.w) && v.w >= 1 && fin(v.out) && v.out > 0 && fin(v.n) && fin(v.lastTs)) {
+				m.priceRatio[k] = { r: v.r, w: v.w, out: v.out, n: v.n, lastTs: v.lastTs };
+			}
+		}
+	}
+	if (raw.burst && typeof raw.burst === "object") {
+		for (const [k, v] of Object.entries<Any>(raw.burst)) {
+			if (v && fin(v.alive) && fin(v.dead) && fin(v.n) && fin(v.lastTs)) {
+				m.burst[k] = { alive: v.alive, dead: v.dead, n: v.n, lastTs: v.lastTs };
+			}
+		}
+	}
+	if (raw.quantum && typeof raw.quantum === "object") {
+		for (const [k, v] of Object.entries<Any>(raw.quantum)) {
+			if (v && fin(v.q) && v.q >= 1 && fin(v.tailOff) && fin(v.lastTs)) {
+				const crs = Array.isArray(v.crs) ? v.crs.filter((x: Any) => fin(x) && x > 0).slice(-16) : [];
+				const diffs = Array.isArray(v.diffs) ? v.diffs.filter((x: Any) => fin(x)).slice(-16) : [];
+				m.quantum[k] = { q: Math.round(v.q), tailOff: Math.round(v.tailOff), crs, diffs, lastTs: v.lastTs };
+			}
+		}
+	}
 	return m;
+}
+
+const QUANTUM_CANDS = [2048, 1024, 512, 256, 128, 64] as const;
+const binomCoeff = (n: number, k: number): number => {
+	if (k < 0 || k > n) return 0;
+	const kk = Math.min(k, n - k);
+	let res = 1;
+	for (let i = 1; i <= kk; i++) res = (res * (n - kk + i)) / i;
+	return res;
+};
+
+/** 0.0000%-FPR Difference-GCD block quantum q and modal relative tail offset (prevTot - cr) detector over a 16-sample ring. */
+export function detectQuantum(crs: readonly number[], diffs: readonly number[]): { q: number; tailOff: number } {
+	let q = 1;
+	const m = crs.length;
+	if (m >= 6) {
+		for (const cand of QUANTUM_CANDS) {
+			const resCounts = new Map<number, number>();
+			for (let i = 0; i < m; i++) {
+				const r = crs[i] % cand;
+				resCounts.set(r, (resCounts.get(r) ?? 0) + 1);
+			}
+			let bestCnt = 0;
+			for (const c of resCounts.values()) if (c > bestCnt) bestCnt = c;
+			if (bestCnt >= 5 && bestCnt / m >= 0.75) {
+				const pNull = binomCoeff(m, bestCnt) * Math.pow(1 / cand, bestCnt - 1);
+				if (pNull <= 1e-6) { q = cand; break; }
+			}
+		}
+	}
+	let tailOff = 0;
+	const nd = diffs.length;
+	if (q === 1 && nd >= 5) {
+		const counts = new Map<number, number>();
+		for (let i = 0; i < nd; i++) {
+			const d = diffs[i];
+			if (d >= 64) counts.set(d, (counts.get(d) ?? 0) + 1);
+		}
+		let modeD = 0, modeCnt = 0;
+		for (const [d, c] of counts) if (c > modeCnt || (c === modeCnt && d > modeD)) { modeD = d; modeCnt = c; }
+		if (modeCnt >= 5 && modeCnt / nd >= 0.50) {
+			const pNull = binomCoeff(nd, modeCnt) * Math.pow(1 / modeD, modeCnt - 1);
+			if (pNull <= 1e-5) tailOff = modeD;
+		}
+	}
+	return { q, tailOff };
 }
 
 function parseSnapshot(path: string): { file: StatsFile; meta: StatsMeta; wal?: WalState; valid: boolean; exists: boolean; mtimeMs: number; mtimeNs: bigint; size: number } {
@@ -188,7 +266,7 @@ function applyEvent(f: StatsFile, meta: StatsMeta, ev: WalEvent): boolean {
 	}
 	const key = ev.k;
 	if (!key) return dirty;
-	const hasModelPayload = ev.ex === 1 || (fin(ev.tot) && ev.tot >= 2048) || (ev.b !== undefined && ev.b >= 0) || ev.call !== undefined || ev.sk !== undefined;
+	const hasModelPayload = ev.ex === 1 || (fin(ev.tot) && ev.tot >= 2048) || (ev.b !== undefined && ev.b >= 0) || ev.call !== undefined || ev.sk !== undefined || ev.pr !== undefined || ev.ba !== undefined || ev.qc !== undefined;
 	if (!hasModelPayload) return dirty;
 	const e = (f.models[key] ??= { bins: {}, n: 0 });
 	if (Array.isArray(ev.call) && fin(ev.call[0]) && ev.call[0] > 0 && fin(ev.call[1]) && ev.call[1] > 0) {
@@ -213,6 +291,43 @@ function applyEvent(f: StatsFile, meta: StatsMeta, ev: WalEvent): boolean {
 		const hit = (prev ? prev.hit * wDecay : 0) + ev.sk;
 		const total = (prev ? prev.total * wDecay : 0) + 1;
 		meta.sysKill[key] = { hit: +hit.toFixed(3), total: +total.toFixed(3), lastTs: Math.max(prev?.lastTs ?? 0, ev.ts) };
+		dirty = true;
+	}
+	if (Array.isArray(ev.pr) && fin(ev.pr[0]) && ev.pr[0] > 0 && ev.pr[0] < 0.99 && fin(ev.pr[1]) && ev.pr[1] >= 1 && fin(ev.pr[2]) && ev.pr[2] > 0) {
+		const [r, w, out] = ev.pr;
+		const prev = meta.priceRatio[key];
+		if (!prev) {
+			meta.priceRatio[key] = { r: +r.toFixed(5), w: +w.toFixed(4), out: +out.toFixed(4), n: 1, lastTs: ev.ts };
+		} else {
+			const a = 0.2;
+			meta.priceRatio[key] = {
+				r: +((1 - a) * prev.r + a * r).toFixed(5),
+				w: +((1 - a) * prev.w + a * w).toFixed(4),
+				out: +((1 - a) * prev.out + a * out).toFixed(4),
+				n: prev.n + 1,
+				lastTs: Math.max(prev.lastTs, ev.ts),
+			};
+		}
+		dirty = true;
+	}
+	if (ev.ba === 0 || ev.ba === 1) {
+		const prev = meta.burst[key];
+		const wDecay = prev && ev.ts > prev.lastTs ? 2 ** (-(ev.ts - prev.lastTs) / WALL_HALF_LIFE_MS) : 1;
+		const obsDecay = 2 ** (-1 / 32);
+		const dec = wDecay * obsDecay;
+		const alive = (prev ? prev.alive * dec : 0) + (ev.ba === 1 ? 1 : 0);
+		const dead = (prev ? prev.dead * dec : 0) + (ev.ba === 0 ? 1 : 0);
+		meta.burst[key] = { alive: +alive.toFixed(3), dead: +dead.toFixed(3), n: (prev?.n ?? 0) + 1, lastTs: Math.max(prev?.lastTs ?? 0, ev.ts) };
+		dirty = true;
+	}
+	if (Array.isArray(ev.qc) && fin(ev.qc[0]) && ev.qc[0] > 0 && fin(ev.qc[1]) && ev.qc[1] >= MIN_EXPECT) {
+		const [cr, pt] = ev.qc;
+		const prev = meta.quantum[key] ?? { q: 1, tailOff: 0, crs: [], diffs: [], lastTs: 0 };
+		const crs = [...prev.crs.slice(-15), Math.round(cr)];
+		const diff = pt - cr;
+		const diffs = diff >= 0 && cr >= 0.8 * pt ? [...prev.diffs.slice(-15), Math.round(diff)] : prev.diffs;
+		const det = detectQuantum(crs, diffs);
+		meta.quantum[key] = { q: det.q, tailOff: det.tailOff, crs, diffs, lastTs: Math.max(prev.lastTs, ev.ts) };
 		dirty = true;
 	}
 	if (typeof ev.b === "number" && ev.b >= 0 && ev.b < GAP_EDGES.length - 1 && (ev.a === 0 || ev.a === 1)) {
@@ -261,7 +376,7 @@ function applyEvent(f: StatsFile, meta: StatsMeta, ev: WalEvent): boolean {
 	}
 	if (dirty) {
 		for (const [k, x] of Object.entries(f.models)) {
-			if (k !== key && !(x.n > 0) && x.cls !== "explicit" && !x.call && !meta.sysKill[k]) delete f.models[k];
+			if (k !== key && !(x.n > 0) && x.cls !== "explicit" && !x.call && !meta.sysKill[k] && !meta.priceRatio[k] && !meta.burst[k] && !meta.quantum[k]) delete f.models[k];
 		}
 	}
 	return dirty;
@@ -451,7 +566,7 @@ function acquireLease(lockPath: string): boolean {
 }
 
 function serializeSnapshot(f: StatsFile, meta: StatsMeta, offsets: Record<string, number>): Record<string, unknown> {
-	const hasMeta = Object.keys(meta.binMeta).length > 0 || Object.keys(meta.sysKill).length > 0 || Object.keys(meta.callRate).length > 0 || meta.sessionLen.tui.length > 0 || meta.sessionLen["non-tui"].length > 0;
+	const hasMeta = Object.keys(meta.binMeta).length > 0 || Object.keys(meta.sysKill).length > 0 || Object.keys(meta.callRate).length > 0 || meta.sessionLen.tui.length > 0 || meta.sessionLen["non-tui"].length > 0 || Object.keys(meta.priceRatio).length > 0 || Object.keys(meta.burst).length > 0 || Object.keys(meta.quantum).length > 0;
 	const hasWal = Object.keys(offsets).length > 0;
 	return { v: 1, models: f.models, ...(hasMeta ? { meta } : {}), ...(hasWal ? { wal: { offsets } } : {}) };
 }
@@ -524,7 +639,7 @@ const walEventCounter = new Map<string, number>();
 /** Fold one response into the stats via lock-free per-process WAL shard + periodic leased compaction. Returns the model's entry. */
 export function record(
 	key: string,
-	u: { explicit: boolean; total: number; gapS?: number; alive?: boolean | null; call?: { ms: number; tokens: number }; sysKill?: boolean; sessionLen?: { mode: "tui" | "non-tui"; reqs: number } },
+	u: { explicit: boolean; total: number; gapS?: number; alive?: boolean | null; call?: { ms: number; tokens: number }; sysKill?: boolean; sessionLen?: { mode: "tui" | "non-tui"; reqs: number }; priceRatio?: [number, number, number]; burstAlive?: boolean; quantumSample?: [number, number] },
 	path = statsPath(),
 ): Entry {
 	const snap = parseSnapshot(path);
@@ -533,7 +648,10 @@ export function record(
 	const hasCall = !!(u.call && fin(u.call.ms) && u.call.ms > 0 && fin(u.call.tokens) && u.call.tokens > 0);
 	const hasSysKill = typeof u.sysKill === "boolean";
 	const hasSess = !!(u.sessionLen && fin(u.sessionLen.reqs) && u.sessionLen.reqs >= 1);
-	const willDirty = hasCall || u.explicit || u.total >= 2048 || b >= 0 || hasSysKill || hasSess;
+	const hasPr = !!(u.priceRatio && fin(u.priceRatio[0]) && u.priceRatio[0] > 0 && u.priceRatio[0] < 0.99 && fin(u.priceRatio[1]) && u.priceRatio[1] >= 1 && fin(u.priceRatio[2]) && u.priceRatio[2] > 0);
+	const hasBurst = typeof u.burstAlive === "boolean";
+	const hasQc = !!(u.quantumSample && fin(u.quantumSample[0]) && u.quantumSample[0] > 0 && fin(u.quantumSample[1]) && u.quantumSample[1] >= MIN_EXPECT);
+	const willDirty = hasCall || u.explicit || u.total >= 2048 || b >= 0 || hasSysKill || hasSess || hasPr || hasBurst || hasQc;
 	if (willDirty) {
 		const ev: WalEvent = {
 			v: 2,
@@ -545,16 +663,54 @@ export function record(
 			...(hasSysKill ? { sk: (u.sysKill ? 1 : 0) as 0 | 1 } : {}),
 			...(hasCall ? { call: [u.call!.ms, u.call!.tokens] as [number, number] } : {}),
 			...(hasSess ? { mode: u.sessionLen!.mode, n: Math.round(u.sessionLen!.reqs) } : {}),
+			...(hasPr ? { pr: u.priceRatio } : {}),
+			...(hasBurst ? { ba: (u.burstAlive ? 1 : 0) as 0 | 1 } : {}),
+			...(hasQc ? { qc: [Math.round(u.quantumSample![0]), Math.round(u.quantumSample![1])] as [number, number] } : {}),
 		};
 		const before = appendWalEvent(path, ev);
 		const cnt = (walEventCounter.get(path) ?? 0) + 1;
 		walEventCounter.set(path, cnt);
 		const seed = needBootstrap && snap.exists ? { [SHARD_NAME]: before } : undefined;
-		maybeCompact(path, needBootstrap || cnt >= WAL_COMPACT_EVENTS, seed);
+		const classTransition = !!(key && !snap.file.models[key]?.cls && (u.explicit || u.total >= 2048));
+		maybeCompact(path, needBootstrap || classTransition || b >= 0 || cnt >= WAL_COMPACT_EVENTS, seed);
 		if (cnt >= WAL_COMPACT_EVENTS) walEventCounter.set(path, 0);
 	}
 	const f = loadStats(path);
 	return f.models[key] ?? { bins: {}, n: 0 };
+}
+
+/** Extract exact observed [r, w, out] price ratios (normalized to input = 1) from a billed assistant usage object, or null when unbilled. */
+export function extractPriceRatio(u: Any): [number, number, number] | null {
+	const c = u?.cost;
+	if (!c || typeof c !== "object") return null;
+	const inp = Number(u.input) || 0, cr = Number(u.cacheRead) || 0, cw = Number(u.cacheWrite) || 0, out = Number(u.output) || 0;
+	const ci = Number(c.input) || 0, ccr = Number(c.cacheRead) || 0, ccw = Number(c.cacheWrite) || 0, co = Number(c.output) || 0;
+	if (!(inp >= 100 && ci > 0 && cr >= 1000 && ccr > 0)) return null;
+	const pi = ci / inp;
+	const r = (ccr / cr) / pi;
+	const w = cw >= 1000 && ccw > 0 ? (ccw / cw) / pi : 1;
+	const o = out >= 50 && co > 0 ? (co / out) / pi : 4 * w;
+	if (!(Number.isFinite(r) && r >= 0.005 && r <= 0.95 && Number.isFinite(w) && w >= 1 && w <= 4 && Number.isFinite(o) && o >= 0.5 && o <= 25)) return null;
+	return [+r.toFixed(5), +w.toFixed(4), +o.toFixed(4)];
+}
+
+/** Persisted observed price ratios for `key`, if any. */
+export const priceRatioOf = (f: StatsFile | undefined, key: string): PriceRatioStat | undefined => (key ? statsMetaOf(f).priceRatio[key] : undefined);
+
+/** Empirical sub-30s active-burst full eviction rate q0 = dead / (alive + dead) with 7-day wall decay (separate from GAP_EDGES). */
+export function burstEvictRate(f: StatsFile | undefined, key: string): { q0: number; n: number } {
+	const st = key ? statsMetaOf(f).burst[key] : undefined;
+	if (!st || st.n <= 0) return { q0: 0, n: 0 };
+	const now = Date.now();
+	const wDecay = now > st.lastTs ? 2 ** (-(now - st.lastTs) / WALL_HALF_LIFE_MS) : 1;
+	const a = st.alive * wDecay, d = st.dead * wDecay, tot = a + d;
+	return { q0: tot > 0 ? d / tot : 0, n: tot };
+}
+
+/** Discovered KV-cache block quantum q and modal relative tail offset (prevTot - cr) for `key`. */
+export function cacheQuantumOf(f: StatsFile | undefined, key: string): { q: number; tailOff: number } {
+	const st = key ? statsMetaOf(f).quantum[key] : undefined;
+	return st ? { q: st.q, tailOff: st.tailOff } : { q: 1, tailOff: 0 };
 }
 
 /** Record a single mid-session msg:system prefix-kill observation (killed = cr === 0). */

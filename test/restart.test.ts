@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { grow } from "../src/core.ts";
 import { G0 } from "../src/plan.ts";
 import { replayGrowth } from "../src/state.ts";
 import { Zip } from "../src/run.ts";
@@ -88,7 +89,7 @@ describe("growth g is rebuilt from the branch", () => {
 		// 10K -> (other model: no delta, previous key resets) -> 14K (other key before: no delta) -> 16K (+2K)
 		const r = replayGrowth(b, G0);
 		expect(r.deltas).toEqual([2_000]);
-		expect(r.g).toBeCloseTo(0.9 * G0 + 0.1 * 2_000, 9);
+		expect(r.g).toBeCloseTo(grow(G0, [], 2_000).g, 9);
 	});
 });
 

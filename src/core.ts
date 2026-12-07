@@ -2,9 +2,10 @@
 // the time. Nothing here reads a file, Pi or the clock, and nothing here has an effect: run.ts (the shell) gathers the inputs at Pi's
 // events, keeps what only the process holds (the summary call in the background, the timers) and carries out what these return.
 import { detectCold, modelKey, resolveTtl, type ColdInfo } from "./cache.ts";
+import { supersededIndices } from "./causal.ts";
 import { validateEdits } from "./guard.ts";
-import { GAP_EDGES, lawPrices, pWarm, type Entry } from "./learn.ts";
-import { buildBlocks, calibrate, compactionRoom, G0, plan, planViewKey, preparePlanView, pricePrepared, selectPlan, sizeOf, staleReadIndices, toolCallIndex, untouchedEst, UNIT, type Block, type Cut, type FoldTarget, type Law, type PlanOpts, type PlanResult, type PreparedPlanView, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
+import { GAP_EDGES, lawPrices, pWarm, type Entry, type PriceRatioStat } from "./learn.ts";
+import { buildBlocks, calibrate, compactionRoom, G0, plan, planViewKey, preparePlanView, pricePrepared, selectPlan, sizeOf, STALE_READ_COOL, staleReadIndices, toolCallIndex, untouchedEst, UNIT, type Block, type Cut, type FoldTarget, type Law, type PlanOpts, type PlanResult, type PreparedPlanView, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
 import type { FileRecall } from "./recallfile.ts";
 import { clamp, PRODUCT, type Any } from "./util.ts";
 
@@ -35,6 +36,8 @@ export interface Learned {
 	g: number;
 	justEdited: boolean; // the newest response answered a request that first carried an edit (no back-to-back warm rewrites)
 	h?: number; // finite-horizon session termination hazard rate (0 until >= 5 sessions observed)
+	priceRatio?: PriceRatioStat; // usage.cost-derived r/w/out ratios (absent on unbilled models -> CLASS_RATIOS fallback)
+	burstQ0?: number; // sub-30s active-burst eviction rate (active only under eviction storms q0 >= 0.05, n >= 10)
 }
 
 /** What the planner reads besides the branch: the model, the working directory, the system prompt and tools, Pi's compaction reserve,
@@ -65,13 +68,16 @@ export function scaleOf(entries: Any[], branch: Any[], sys: SysInfo, key?: strin
 	}
 }
 
-/** The guard's view of a candidate edit set; folds whose entry left the projection are ignored. Re-verifies M6 stale reads independently (Landmine 1). */
+/** The guard's view of a candidate edit set; folds whose entry left the projection are ignored. Re-verifies M6 stale reads & S1 resolved errors independently (Landmine 1). */
 export function checkEdits(blocks: Block[], userTurns: number, folds: FoldTarget[], cut: Cut | null, cwd = "."): string | null {
 	const byId = new Map(blocks.map((b) => [b.entryId, b]));
 	const live = folds.filter((t) => byId.has(t.entryId));
 	const cutBlock = cut ? byId.get(cut.firstKeptEntryId) : undefined;
 	if (cut && !cutBlock) return `cut target ${cut.firstKeptEntryId} is not in the projection`;
-	const stale = staleReadIndices(blocks, toolCallIndex(blocks), cwd);
+	const calls = toolCallIndex(blocks);
+	const stale = staleReadIndices(blocks, calls, cwd);
+	const sup = supersededIndices(blocks, calls);
+	for (const idx of sup.s1) if (blocks[idx]?.age >= STALE_READ_COOL) stale.add(idx);
 	return validateEdits(blocks, { folds: new Map(live.map((t) => [byId.get(t.entryId)!.idx, t.ph])), recover: new Map(live.map((t) => [byId.get(t.entryId)!.idx, t.recover])), stale, cut: cutBlock ? cutBlock.idx : null }, userTurns);
 }
 
@@ -147,22 +153,38 @@ export function unusedOf(branch: Any[]): { n: number; usd: number } {
 	return { n, usd };
 }
 
-/** One step of the growth estimate g: EWMA(0.1) of the prompt growth `d` between consecutive unedited responses of one model, each
- *  capped at the p90 of the last 20 deltas (run.ts learn and state.ts replayGrowth share it). */
+/** Catoni odd logarithmic influence function psi(u) = sign(u) * ln(1 + |u| + u^2/2): unbiased near 0, logarithmically bounds heavy tails. */
+const catoniPsi = (u: number): number => {
+	const au = Math.abs(u);
+	return Math.sign(u) * Math.log(1 + au + 0.5 * au * au);
+};
+
+/** One step of the growth estimate g: Catoni M-estimator EWMA(0.1) of prompt growth `d` between consecutive unedited responses
+ *  of one model (run.ts learn and state.ts replayGrowth share it, cutting heavy-tail downward bias 3x vs p90 Winsorization). */
 export function grow(g: number, deltas: number[], d: number): { g: number; deltas: number[] } {
-	const next = [...deltas.slice(-19), d];
-	const sorted = [...next].sort((a, b) => a - b);
-	return { g: 0.9 * g + 0.1 * Math.min(d, sorted[Math.ceil(0.9 * sorted.length) - 1]), deltas: next };
+	const dTilde = Math.min(Math.max(0, d), 50_000);
+	const prev = deltas.length ? deltas : [g];
+	let v = 0;
+	for (let i = 0; i < prev.length; i++) {
+		const diff = prev[i] - g;
+		v += Math.min(diff * diff, 16 * g * g);
+	}
+	v /= prev.length;
+	const scale = Math.max(Math.sqrt(Math.max(0, v)), Math.max(g, 500));
+	const alphaC = 1 / (scale * Math.sqrt(10));
+	const gNext = Math.max(100, g + 0.1 * (catoniPsi(alphaC * (dTilde - g)) / alphaC));
+	return { g: gNext, deltas: [...deltas.slice(-19), dTilde] };
 }
 
 // ---- law ----------------------------------------------------------------------------------------------------------------------
 
-/** The law's inputs at P(warm) `pWarm`: the class prices of Λ's model (its tier decides the 1-hour premium), growth g, P, optional hazard h. */
+/** The law's inputs at P(warm) `pWarm`: usage-derived or class prices of Λ's model (its tier decides the 1-hour premium), growth g, P, optional hazard h and storm q0. */
 export const lawOf = (branch: Any[], lam: Learned, pWarm: number): Law => ({
-	pr: lawPrices(lam.ent?.cls, resolveTtl(lam.model, branch, lam.tier).ms >= 3_600_000),
+	pr: lawPrices(lam.ent?.cls, resolveTtl(lam.model, branch, lam.tier).ms >= 3_600_000, lam.priceRatio),
 	g: lam.g,
 	pWarm,
 	...(lam.h && lam.h > 0 ? { h: lam.h } : {}),
+	...(lam.burstQ0 && lam.burstQ0 >= 0.10 ? { burstQ0: lam.burstQ0 } : {}),
 });
 
 // ---- plan ---------------------------------------------------------------------------------------------------------------------

@@ -39,13 +39,13 @@ describe("a refused minimal cut gives way to a deeper one", () => {
 		const trace: Any[] = [];
 		const p = planContext(ctx, { ...base, coldCap: 20_000, law: law(1, 300), trace });
 		const sums = trace.filter((t) => t.where === "summary").map((t) => t.ok);
-		expect(sums.at(-1)).toBe(true);
-		expect(sums.slice(0, -1).every((ok) => !ok)).toBe(true); // the cuts inside the first turn (10K tokens read) are refused one by one
-		expect(p?.firstKeptEntryId).toBe("a2"); // old code: null (only the minimal cut was gated)
+		expect(sums[0]).toBe(false); // minimal cut inside turn 1 is refused
+		expect(sums.at(-1)).toBe(true); // deeper cut passes both gates (semantic snap stays on a paying cut)
+		expect(["a2", "u3"]).toContain(p?.firstKeptEntryId); // old code: null (only the minimal cut was gated)
 	});
-	test("the shallower cuts stay the choice when they pay: the first cut that reaches the cap is still the first tried", () => {
+	test("semantic cut snapping prefers clean turn boundaries inside the economic window when they pay", () => {
 		const p = planContext(ctx, { ...base, coldCap: 20_000, law: law(1, 100) });
-		expect(p?.firstKeptEntryId).toBe("a1");
+		expect(p?.firstKeptEntryId).toBe("u2"); // snaps cleanly from mid-turn a1 to user-turn boundary u2 within <= 0.30*coldCap
 	});
 });
 

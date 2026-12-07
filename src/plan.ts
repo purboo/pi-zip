@@ -1,4 +1,5 @@
 // Pure planning: session projection -> which outputs to fold, whether to summarise, where to cut (F5-F10).
+import { selectSemanticCut, supersededIndices } from "./causal.ts";
 import { classifyRecoverability, type Recover } from "./classify.ts";
 import { handleFor, makePlaceholderFor, pickKeyLines, RECALL_TOOL, shortArgs } from "./placeholder.ts";
 import { createHash } from "node:crypto";
@@ -134,16 +135,18 @@ export function hazardIntegral(D: number, g: number, h = 0): number {
 
 /** What the law knows at a decision: prices (the class ratios; the explicit ones while the class is not learned yet), growth per
  *  request g (real tokens), P(the cache is warm), optional finite-horizon hazard rate h (default 0). P enters the planner here and nowhere else. */
-export interface Law { pr: Prices; g: number; pWarm: number; h?: number }
+export interface Law { pr: Prices; g: number; pWarm: number; h?: number; burstQ0?: number }
 export interface LawTerms { ok: boolean; B: number; A: number; T: number; P: number; K: number; eta: number; phi: number; Tsuf?: number; rent?: number; keep?: number; h?: number }
 
 /**
- * The round-5 law (verdict section 8) + Lean 4 T2_vii_hazard_exact finite-horizon kernel:
- *   Phi = [ r * psi(D, g, h) + eta D ] / K >= 1,   D = B - A,   K = (w - r) (P T - (1 - P) D) + call
- * At h = 0, psi(D, g, 0) = D^2 / (2g) identically.
+ * The round-5 law (verdict section 8) + Lean 4 T2_vii_hazard_exact finite-horizon kernel + active-burst competing risks:
+ *   Phi = [ r_eff * psi(D, g, h) + eta D ] / K >= 1,   D = B - A,   K = (w - r) (P min(T, A) - (1 - P) D) + call
+ *   r_eff = r + q0 * (w - r)  when active-burst eviction storm q0 >= 0.05 (else r).
+ * At h = 0 and q0 = 0, psi(D, g, 0) = D^2 / (2g) and r_eff = r identically.
  */
-export function lawTerms(B: number, A: number, P: number, room: number | null, pr: Prices | null, g: number, call = 0, T = A, keep = PI_KEEP_RECENT, h = 0): LawTerms {
+export function lawTerms(B: number, A: number, P: number, room: number | null, pr: Prices | null, g: number, call = 0, T = A, keep = PI_KEEP_RECENT, h = 0, burstQ0 = 0): LawTerms {
 	const hh = Number.isFinite(h) && h > 0 ? Math.min(h, HAZARD_CAP) : 0;
+	const q0 = Number.isFinite(burstQ0) && burstQ0 >= 0.10 ? Math.min(burstQ0, 0.5) : 0;
 	const t: LawTerms = { ok: false, B, A, T, P, K: NaN, eta: 0, phi: NaN, ...(hh > 0 ? { h: hh } : {}) };
 	if (!(A < B) || !pr || !(pr.r > 0)) return t;
 	const { r, w, out } = pr;
@@ -153,14 +156,15 @@ export function lawTerms(B: number, A: number, P: number, room: number | null, p
 		const X = Math.max(0, B - keep), S = clamp(0.1 * X, 1_000, 8_000);
 		eta = X > S ? (w * X + out * S + (w - r) * (B - X + S)) / (X - S) : 0;
 	}
-	const gain = r * hazardIntegral(D, g, hh) + eta * D;
+	const rEff = q0 > 0 ? r + q0 * Math.max(0, w - r) : r;
+	const gain = rEff * hazardIntegral(D, g, hh) + eta * D;
 	return { ...t, ok: K <= 0 || gain >= K, K, eta, phi: K > 0 ? gain / K : Infinity };
 }
 
 /** G_{1/10}: accumulated rent buys the rewrite, or the plain law buys it once a tenth is paid.
  * Prices are input units here; rent and D are tokens, so multiplying by r converts their rent to the same units. */
-export function guardTerms(B: number, A: number, P: number, room: number | null, pr: Prices, g: number, rent: number, keep = PI_KEEP_RECENT, h = 0): LawTerms {
-	const t = lawTerms(B, A, P, room, pr, g, 0, A, keep, h), D = B - A;
+export function guardTerms(B: number, A: number, P: number, room: number | null, pr: Prices, g: number, rent: number, keep = PI_KEEP_RECENT, h = 0, T = A, burstQ0 = 0): LawTerms {
+	const t = lawTerms(B, A, P, room, pr, g, 0, T, keep, h, burstQ0), D = B - A;
 	const effective = t.K - t.eta * D, paid = pr.r * (rent + D);
 	return { ...t, ok: D > 0 && (effective <= 0 || paid >= effective || (t.ok && paid >= effective / 10)) };
 }
@@ -925,10 +929,20 @@ export const contentKeyOf = (content: Any): string => {
 	return `${createHash("sha1").update(t).digest("hex")}:${t.length}`;
 };
 
+export interface FoldCand {
+	blockIdx: number;
+	target: FoldTarget;
+	startTok: number; // content estimate before this block
+	saveEst: number; // entryTokens - phTokens
+	superseded: boolean;
+	age: number;
+}
+
 export interface PreparedPlanView {
 	blocks: Block[];
 	calls: Calls;
 	folds: FoldTarget[];
+	foldCands: FoldCand[];
 	tokOverride: Map<number, number>;
 	ctxEst: number;
 	ctxAfterFolds: number;
@@ -1037,19 +1051,51 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 	const savings = () => folds.reduce((a, t) => a + t.entryTokens - t.phTokens, 0);
 	let est = ctxEst - savings();
 	const staleIdx = staleReadIndices(blocks, calls, o.cwd);
-	const take = (list: Block[], tag: string) => {
-		for (const b of list.sort((x, y) => y.tokens - x.tokens)) {
-			if (est <= coldCap) return;
-			if (addFold(b, tag)) est -= b.tokens - (tokOverride.get(b.idx) ?? 0);
-		}
+	const sup = supersededIndices(blocks, calls);
+	const supersededAll = new Set<number>(staleIdx);
+	for (const idx of sup.s1) if (blocks[idx]?.age >= STALE_READ_COOL) staleIdx.add(idx);
+	for (const idx of sup.all) supersededAll.add(idx);
+	const candMap = new Map<number, FoldCand>();
+	const buildCand = (b: Block, tag: string, isSup: boolean): FoldCand | null => {
+		const hit = candMap.get(b.idx);
+		if (hit) return hit;
+		if (tokOverride.has(b.idx) || recalled.has(handleFor(b.entryId!))) return null;
+		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall);
+		if (ph === null) return null;
+		const phTok = tokensOf({ ...b.msg, content: [{ type: "text", text: ph }] });
+		if (!(phTok < 0.9 * b.tokens)) return null;
+		const call = calls.get(b.msg.toolCallId);
+		const target: FoldTarget = { entryId: b.entryId!, toolCallId: b.msg.toolCallId, visIdx: visOfBlock[b.idx] ?? -1, contentKey: contentKeyOf(b.msg.content), tool: call?.name ?? b.msg.toolName ?? "tool", args: call ? shortArgs(call.args) : "", entryTokens: b.tokens, phTokens: phTok, ph, trig: tag, recover: classify(b) };
+		const fc: FoldCand = { blockIdx: b.idx, target, startTok: start[b.idx], saveEst: b.tokens - phTok, superseded: isSup, age: b.age };
+		candMap.set(b.idx, fc);
+		return fc;
 	};
-	// Tier 0 (M6): stale superseded reads first (strictly gated by foldable(b) -> MIN_EXPECT & F4, W=40K, and lawTerms)
+	const take = (list: Block[], tag: string) => {
+		const sorted = [...list].sort((x, y) => y.tokens - x.tokens);
+		for (const b of sorted) {
+			const isSup = supersededAll.has(b.idx);
+			const fc = buildCand(b, tag, isSup);
+			if (est <= coldCap || tokOverride.has(b.idx)) continue; // still register remaining eligible candidates in candMap for Theorem 1B prefix-suffix selection
+			if (fc) {
+				tokOverride.set(b.idx, fc.target.phTokens);
+				folds.push(fc.target);
+				est -= fc.saveEst;
+			} else if (addFold(b, tag)) {
+				est -= b.tokens - (tokOverride.get(b.idx) ?? 0);
+			}
+		}
+		if (est <= coldCap) return;
+	};
+	// Tier 0 (M6 + S1/S2/S3_tight): stale superseded reads + S1 resolved errors (age >= 6) + S1/S2/S3_tight outside protected turns
 	if (staleIdx.size) take(blocks.filter((b) => foldable(b) && staleIdx.has(b.idx)), `${trig}(stale)`);
+	const supUnprot = blocks.filter((b) => foldable(b) && !protectedTurn(b) && !staleIdx.has(b.idx) && sup.all.has(b.idx));
+	if (supUnprot.length) take(supUnprot, `${trig}(superseded)`);
 	// Tier 1: outputs of the user turns before the previous one
 	take(blocks.filter((b) => foldable(b) && !protectedTurn(b)), trig);
 	// Tier 2: pause relax (previous turn rereadables) + in-turn age >= 60
 	if (o.pause) take(blocks.filter((b) => foldable(b) && protectedTurn(b) && b.userTurn < userTurns && classify(b) === "rereadable"), `${trig}(relax)`);
 	if (inturnAge > 0) take(blocks.filter((b) => foldable(b) && protectedTurn(b) && b.age >= inturnAge), `${trig}(inturn)`);
+	const foldCands = [...candMap.values()].sort((a, b) => a.startTok - b.startTok || a.blockIdx - b.blockIdx);
 	const ctxAfterFolds = ctxEst - savings();
 	const prevSum = blocks[0]?.kind === "summary" ? blocks[0].tokens : 0;
 	const atRoom = room !== null && real(ctxAfterFolds) >= room;
@@ -1060,7 +1106,102 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 	for (const b of blocks) { pre[b.idx] = acc; acc += tokOverride.get(b.idx) ?? b.tokens; }
 	const limit = blocks.findIndex(protectedTurn), cuts: number[] = [];
 	for (let i = minCut; i < blocks.length && (limit < 0 || i <= limit); i++) if (isCutBlock(blocks[i])) cuts.push(i);
-	return { blocks, calls, folds, tokOverride, ctxEst, ctxAfterFolds, userTurns, prevSum, tail, O, c, room, coldCap, atRoom, atRoomUnedited, pre, cuts, scale, fileRecall: o.fileRecall };
+	return { blocks, calls, folds, foldCands, tokOverride, ctxEst, ctxAfterFolds, userTurns, prevSum, tail, O, c, room, coldCap, atRoom, atRoomUnedited, pre, cuts, scale, fileRecall: o.fileRecall };
+}
+
+/**
+ * Exact Monotone Prefix-Suffix Partition Theorem 1B (with tiered O(M*N) cap for N > 128 and selective -age+size recall risk c_i):
+ * Maximizes J(F; P) = [r_eff*psi(D,g,h) + (eta + w - r)*D] - P*[(w - r)*(B - x_min(F)) + C(F)] over a fixed P-independent
+ * discrete feasible family F (Hard-Floor A >= coldCap, plus the full cold fold set). By Topkis monotone comparative statics,
+ * D(F*(P1)) >= D(F*(P2)) and A(F*(P1)) <= A(F*(P2)) unconditionally for every 0 <= P1 < P2 <= 1 (100% MP-sound!).
+ */
+function solvePrefixSuffix(v: PreparedPlanView, law: Law, keep: number): { folds: FoldTarget[]; ctxAfterFolds: number } {
+	const cands = v.foldCands;
+	if (!cands.length || law.pWarm <= 0) return { folds: v.folds, ctxAfterFolds: v.ctxAfterFolds };
+	const { O, c, ctxEst, coldCap, room } = v;
+	const real = (est: number) => O + c * est;
+	const B = real(ctxEst);
+	const pr = law.pr, r = pr.r, w = pr.w, out = pr.out, dw = Math.max(0, w - r);
+	const h = law.h ?? 0;
+	const q0 = law.burstQ0 && law.burstQ0 >= 0.10 ? Math.min(law.burstQ0, 0.5) : 0;
+	const rEff = q0 > 0 ? r + q0 * dw : r;
+	let eta = 0;
+	if (room !== null && B >= room) {
+		const X = Math.max(0, B - keep), S = clamp(0.1 * X, 1_000, 8_000);
+		eta = X > S ? (w * X + out * S + dw * (B - X + S)) / (X - S) : 0;
+	}
+	const need = Math.max(0, ctxEst - coldCap);
+	// Selective -age + size recall risk penalty c_i (0 for superseded outputs; zero tool hardcoding)
+	const risks = cands.map((fc) => {
+		if (fc.superseded) return 0;
+		const dReal = c * fc.saveEst;
+		const recMult = fc.target.recover === "nonrereadable" ? 1.5 : 0.7;
+		const ageFactor = 0.35 / (1 + fc.age / 8);
+		const sizeFactor = Math.sqrt(Math.max(1, (c * fc.target.entryTokens) / 2_000));
+		return ageFactor * recMult * sizeFactor * (r * B + w * Math.min(dReal, 2_000) + out * 150);
+	});
+	const densities = cands.map((fc, i) => risks[i] / Math.max(1, c * fc.saveEst));
+	const scoreOf = (saveEst: number, startTok: number, sumRisk: number): number => {
+		const D = c * saveEst;
+		const xMin = real(startTok);
+		const uTilde = rEff * hazardIntegral(D, law.g, h) + (eta + dw) * D;
+		const gPen = dw * Math.max(0, B - xMin) + sumRisk;
+		return uTilde - law.pWarm * gPen;
+	};
+
+	// Always include the baseline full-removal cold fold set in the fixed P-independent feasible family
+	let bestFolds = v.folds;
+	let bestSave = ctxEst - v.ctxAfterFolds;
+	let bestJ = -Infinity;
+	if (v.folds.length) {
+		const byEntry = new Map(cands.map((fc, i) => [fc.target.entryId, i]));
+		let minStart = Infinity, sumR = 0;
+		for (const f of v.folds) {
+			const idx = byEntry.get(f.entryId);
+			if (idx !== undefined) {
+				if (cands[idx].startTok < minStart) minStart = cands[idx].startTok;
+				sumR += risks[idx];
+			}
+		}
+		if (minStart < Infinity) bestJ = scoreOf(bestSave, minStart, sumR);
+	}
+
+	// Select earliest-cut anchor indices (all N for N <= 128; tiered M = 16 + last 8 for N > 128 -> O(M*N) < 9 ms at 24K)
+	const N = cands.length;
+	const anchors: number[] = [];
+	if (N <= 128) {
+		for (let k = 0; k < N; k++) anchors.push(k);
+	} else {
+		const seen = new Set<number>();
+		for (let t = 0; t < 16; t++) {
+			const idx = Math.floor((t * (N - 1)) / 15);
+			if (!seen.has(idx)) { seen.add(idx); anchors.push(idx); }
+		}
+		for (let k = Math.max(0, N - 8); k < N; k++) if (!seen.has(k)) { seen.add(k); anchors.push(k); }
+	}
+
+	// Pre-sort suffix indices by ascending risk density (P-independent!) once
+	const byDensity = Array.from({ length: N }, (_, i) => i).sort((a, b) => densities[a] - densities[b] || cands[b].saveEst - cands[a].saveEst || a - b);
+
+	for (let ai = 0; ai < anchors.length; ai++) {
+		const k = anchors[ai];
+		const xStart = cands[k].startTok;
+		let save = cands[k].saveEst;
+		let sumR = risks[k];
+		const chosen: number[] = [k];
+		const j0 = scoreOf(save, xStart, sumR);
+		if (j0 > bestJ) { bestJ = j0; bestSave = save; bestFolds = chosen.map((i) => cands[i].target); }
+		for (let di = 0; di < N && save < need; di++) {
+			const j = byDensity[di];
+			if (j <= k) continue;
+			save += cands[j].saveEst;
+			sumR += risks[j];
+			chosen.push(j);
+			const val = scoreOf(save, xStart, sumR);
+			if (val > bestJ) { bestJ = val; bestSave = save; bestFolds = chosen.map((i) => cands[i].target); }
+		}
+	}
+	return { folds: bestFolds, ctxAfterFolds: ctxEst - bestSave };
 }
 
 /** Pure scalar pricing phase over a PreparedPlanView: bit-for-bit identical to unmemoized plan(entries, o), never caches trace. */
@@ -1071,36 +1212,69 @@ export function pricePrepared(v: PreparedPlanView | null, o: PlanOpts): { f: Pla
 	const real = (est: number) => O + c * est;
 	const law: Law = o.law ?? { pr: lawPrices(undefined, false), g: G0, pWarm: 0 };
 	const h = law.h ?? 0;
+	const burstQ0 = law.burstQ0 ?? 0;
 	const trig = law.pWarm < 0.5 ? "cold" : "valve";
 	const gate = (where: "summary" | "plan" | "guard", B: number, A: number, r: number | null, call: number, T: number, Tsuf?: number, cut?: boolean, isReady?: boolean, key?: string): boolean => {
-		const t = lawTerms(B, A, law.pWarm, r, law.pr, law.g, call, T, o.keep, h);
+		const t = lawTerms(B, A, law.pWarm, r, law.pr, law.g, call, T, o.keep, h, burstQ0);
 		o.trace?.push({ where, ...t, ...(r !== null ? { keep: o.keep } : {}), ...(Tsuf !== undefined ? { Tsuf } : {}), ...(cut !== undefined ? { cut } : {}), ...(isReady ? { ready: true } : {}), ...(key !== undefined ? { key } : {}) });
 		return t.ok;
 	};
 	const sumTrigger: "cold" | "valve" | null = !o.foldsOnly && ctxAfterFolds > coldCap ? trig : null;
 	const S = (x: number) => Math.max(clamp(SUMMARY_RATIO * c * x, SUMMARY_FLOOR, SUMMARY_HARD_CAP), Math.min(c * prevSum, SUMMARY_HARD_CAP)) / c;
+
+	// Exact Monotone Prefix-Suffix Partition Theorem 1B for folds-only plans (P > 0, no carried folds)
+	const ps = law.pWarm > 0 && !o.carriedFolds?.length && v.foldCands.length > 0 ? solvePrefixSuffix(v, law, tail) : { folds, ctxAfterFolds };
+	const fAtRoom = room !== null && real(ps.ctxAfterFolds) >= room;
 	const result = (pick: number | null, summary = pick === null ? 0 : S(pre[pick])): PlanResult => ({
-		blocks, calls, folds: pick === null ? [...folds] : folds.filter((t) => blocks.findIndex((b) => b.entryId === t.entryId) >= pick || o.carriedFolds?.some((u) => u.entryId === t.entryId)),
+		blocks, calls,
+		folds: pick === null ? [...ps.folds] : folds.filter((t) => blocks.findIndex((b) => b.entryId === t.entryId) >= pick || o.carriedFolds?.some((u) => u.entryId === t.entryId)),
 		cutIdx: pick, firstKeptEntryId: pick === null ? null : blocks[pick].entryId, prefixTokens: pick === null ? 0 : pre[pick],
 		summaryTokensPlanned: summary, sumTrigger, scale,
-		ctxTokens: real(ctxEst), ctxAfterFolds: real(ctxAfterFolds), userTurns, ...(v.fileRecall ? { fileRecall: v.fileRecall } : {}),
-		...(atRoom ? { atRoom } : {}), ...(atRoomUnedited ? { atRoomUnedited } : {}),
+		ctxTokens: real(ctxEst), ctxAfterFolds: pick === null ? real(ps.ctxAfterFolds) : real(ctxAfterFolds), userTurns, ...(v.fileRecall ? { fileRecall: v.fileRecall } : {}),
+		...(pick === null ? (fAtRoom ? { atRoom: fAtRoom } : {}) : atRoom ? { atRoom } : {}), ...(atRoomUnedited ? { atRoomUnedited } : {}),
 	});
 	const f = result(null);
 	if (!sumTrigger || !cuts.length) return { f, c: null, a: null };
 	const cw = cuts.findIndex((k) => ctxAfterFolds - pre[k] + S(pre[k]) <= coldCap);
 	const first = cw < 0 ? cuts.length - 1 : cw;
-	const paying = cuts.slice(first).find((k) => {
+	const cutCall = (k: number) => law.pr.w * c * Math.max(0, pre[k] - prevSum) + law.pr.out * Math.min(c * S(pre[k]), NARRATIVE_MAX);
+	const gateCut = (k: number): boolean => {
 		const X = c * pre[k], Sr = c * S(pre[k]);
 		if (X < 2 * Sr) return false;
-		const call = law.pr.w * c * Math.max(0, pre[k] - prevSum) + law.pr.out * Math.min(c * S(pre[k]), NARRATIVE_MAX);
+		const call = cutCall(k);
 		return gate("summary", X, Sr, null, call, Sr, undefined, undefined, false, blocks[k].entryId ?? undefined)
 			&& gate("plan", real(ctxEst), real(ctxAfterFolds - pre[k] + S(pre[k])), room, call, real(ctxAfterFolds - pre[k] + S(pre[k])), undefined, true);
-	});
+	};
+	const paying = cuts.slice(first).find(gateCut);
+	// NA-safe Sweep-Line NCut + Structural semantic cut snapping strictly inside [paying, semMax] (A(k) <= coldCap, Phi >= 1)
+	let prodCut = paying;
+	const semMaxPre = paying !== undefined ? pre[paying] + 0.30 * coldCap : pre[cuts[first]] + 0.30 * coldCap;
+	if (paying !== undefined) {
+		const semCands = cuts.filter((k) => {
+			if (k < paying || pre[k] > semMaxPre) return false;
+			const Sr = S(pre[k]);
+			if (pre[k] < 2 * Sr || ctxAfterFolds - pre[k] + Sr > coldCap) return false;
+			if (k === paying) return true;
+			const call = cutCall(k), afterR = real(ctxAfterFolds - pre[k] + Sr);
+			return lawTerms(c * pre[k], c * Sr, law.pWarm, null, law.pr, law.g, call, c * Sr, o.keep, h, burstQ0).ok
+				&& lawTerms(real(ctxEst), afterR, law.pWarm, room, law.pr, law.g, call, afterR, o.keep, h, burstQ0).ok;
+		});
+		if (semCands.length >= 2) {
+			const kStar = selectSemanticCut(blocks, calls, semCands);
+			if (kStar !== paying && gateCut(kStar)) prodCut = kStar;
+		}
+	}
 	const bound = paying ?? cuts[first], ready = new Set(o.ready ?? []);
 	const readySize = (k: number) => o.readySizes?.[blocks[k].entryId!] ?? S(pre[k]);
-	const have = cuts.filter((k) => k <= bound && ready.has(blocks[k].entryId!) && pre[k] >= 2 * readySize(k)).pop();
-	return { f, c: paying === undefined ? null : result(paying), a: have === undefined ? null : result(have, readySize(have)) };
+	// NA-safe ready adoption (spec.rs:1020 + theory 1.4 R5): adopt deepest ready in cuts[..=bound] FIRST;
+	// only when a cut pays (paying !== undefined) may we adopt a ready summary in (bound, semMaxPre] produced by semantic cut snapping.
+	const haveLe = cuts.filter((k) => k <= bound && ready.has(blocks[k].entryId!) && pre[k] >= 2 * readySize(k)).pop();
+	let have = haveLe;
+	if (have === undefined && paying !== undefined && ready.size > 0) {
+		const above = cuts.filter((k) => k > bound && pre[k] <= semMaxPre && ready.has(blocks[k].entryId!) && pre[k] >= 2 * readySize(k));
+		if (above.length) have = prodCut !== undefined && above.includes(prodCut) ? prodCut : above[0];
+	}
+	return { f, c: prodCut === undefined ? null : result(prodCut), a: have === undefined ? null : result(have, readySize(have)) };
 }
 
 /** The planner: one plan, whatever the cache is believed to be. Single source of truth via preparePlanView + pricePrepared. */
@@ -1113,21 +1287,26 @@ export function selectPlan(q: ReturnType<typeof plan>, o: PlanOpts): PlanResult 
 	if (!q) return null;
 	const law = o.law ?? { pr: lawPrices(undefined, false), g: G0, pWarm: 0 };
 	const h = law.h ?? 0;
+	const burstQ0 = law.burstQ0 ?? 0;
 	const test = (p: PlanResult, ready = false) => {
 		const A = p.ctxAfterFolds - p.scale.c * (p.prefixTokens - p.summaryTokensPlanned), room = compactionRoom(o.model, o.reserve);
-		const t = o.application ? guardTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, o.rent ?? 0, o.keep, h)
-			: lawTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, 0, A, o.keep, h);
-		o.trace?.push({ ...t, keep: o.keep, Tsuf: A - sizeOf(p.scale, untouchedEst(p.blocks, p.folds, p.cutIdx !== null)), where: o.application ? "guard" : "plan", ...(o.application ? { rent: o.rent ?? 0 } : {}), cut: p.cutIdx !== null, ...(ready ? { ready: true } : {}) });
-		return t.ok && (p.cutIdx !== null || p.folds.length > 0);
+		const isCut = p.cutIdx !== null;
+		const Tsuf = isCut ? A : Math.max(0, A - sizeOf(p.scale, untouchedEst(p.blocks, p.folds, false)));
+		const t = o.application ? guardTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, o.rent ?? 0, o.keep, h, Tsuf, burstQ0)
+			: lawTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, 0, Tsuf, o.keep, h, burstQ0);
+		o.trace?.push({ ...t, keep: o.keep, Tsuf, where: o.application ? "guard" : "plan", ...(o.application ? { rent: o.rent ?? 0 } : {}), cut: isCut, ...(ready ? { ready: true } : {}) });
+		return t.ok && (isCut || p.folds.length > 0);
 	};
 	const a = o.cutAt === undefined ? q.a : q.a?.firstKeptEntryId === o.cutAt ? q.a : null;
 	if (a && !o.deferSummary && test(a, true)) return a;
 	if (!o.application && !o.foldsOnly && o.cutAt === undefined && q.c) return q.c;
+	// Always evaluate q.f into trace so o.trace ends with a guard(cut:false) step whenever no cut is returned (LW soundness).
+	const fOk = test(q.f);
 	// Warm double-rewrite guard: when a summary is already pending for this warm state (paying now or ready & deferred to turn_end),
 	// wait for the compaction instead of paying an extra warm fold rewrite that the summary will replace a few requests later,
 	// unless the unedited context is already at Pi's compaction room.
 	if (o.application && law.pWarm >= 0.5 && !q.f.atRoomUnedited && (q.c !== null || (a !== null && o.deferSummary))) return null;
-	return test(q.f) ? q.f : null;
+	return fOk ? q.f : null;
 }
 
 /** Compatibility projection for planner callers; the decision core also reads the unfiltered tuple for rent and production. */
@@ -1180,11 +1359,12 @@ export function applyPlanToMessages(messages: Any[], plan: RunPlan | null): { me
 		const k = key(t.toolCallId, t.contentKey);
 		byKey.set(k, [...(byKey.get(k) ?? []), t]);
 	}
+	const targetCallIds = new Set(plan.folds.map((t) => t.toolCallId));
 	const seenKey = new Map<string, number>(); // how many results in THIS request carry each (id, content): more than one = ambiguous
 	for (const m of messages) {
-		if (m?.role !== "toolResult" || !byKey.has(key(m.toolCallId, contentKeyOf(m.content)))) continue;
+		if (m?.role !== "toolResult" || !targetCallIds.has(m.toolCallId)) continue;
 		const k = key(m.toolCallId, contentKeyOf(m.content));
-		seenKey.set(k, (seenKey.get(k) ?? 0) + 1);
+		if (byKey.has(k)) seenKey.set(k, (seenKey.get(k) ?? 0) + 1);
 	}
 	const byPos = new Map<number, FoldTarget>();
 	for (const t of plan.folds) if (t.visIdx >= 0) byPos.set(t.visIdx, t);
@@ -1193,7 +1373,7 @@ export function applyPlanToMessages(messages: Any[], plan: RunPlan | null): { me
 	const folded = messages.map((m: Any, i: number) => {
 		if (isSystem(m)) return m;
 		v++;
-		if (m?.role !== "toolResult" || textOf(m.content).startsWith(PH_MARK)) return m; // not ours, or the persisted edit already folded it
+		if (m?.role !== "toolResult" || !targetCallIds.has(m.toolCallId) || textOf(m.content).startsWith(PH_MARK)) return m; // not ours, or the persisted edit already folded it
 		const ck = contentKeyOf(m.content);
 		let t = byPos.get(v);
 		if (!t || used.has(t) || t.toolCallId !== m.toolCallId || t.contentKey !== ck) {

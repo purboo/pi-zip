@@ -1,8 +1,9 @@
 // Summary (F11, F12): deterministic skeleton (user words verbatim + files/commands) + model-written narrative + handle table.
 // Thinking is never quoted or paraphrased: it is stripped before the model sees the prefix.
 import { randomUUID } from "node:crypto";
+import { argTokens, normalizeCallArgs, supersededIndices, tokenJaccard } from "./causal.ts";
 import { blockTime, cdDirOf, clipMid, distinctLines, handleFor, keyTexts, outcomeHint, RECALL_TOOL, shortArgs, strippableCdDirs, whenLabel } from "./placeholder.ts";
-import { type Block, type Cut, type PlanResult, NARRATIVE_CALL_MAX, NARRATIVE_MAX, settings, toolCallIndex } from "./plan.ts";
+import { type Block, type Cut, type PlanResult, NARRATIVE_CALL_MAX, NARRATIVE_MAX, SUMMARY_HARD_CAP, settings, toolCallIndex } from "./plan.ts";
 import { type FileRecall, fileRecallHow } from "./recallfile.ts";
 import { type Any, clamp, clip, envInt, fmtWhen, textOf, tok4 } from "./util.ts";
 
@@ -31,8 +32,8 @@ export const TABLE_ROWS = envInt("SUM_TABLE_ROWS", 18);
 const when = (r: { at?: number; turn?: number; when?: string }) => { const w = r.when ?? whenLabel(r.at, r.turn); return w ? ` · ${w}` : ""; };
 const tableLine = (r: HandleRow) => `- ${r.handle} · ${r.tool}${r.args ? " " + r.args : ""}${when(r)}${r.outcome ? ` · ${r.outcome}` : ""} · ${clip(r.hint, 90)}`;
 
-/** Hard total summary budget (M5: 28,000 chars = 7,000 tok4; skeleton <= 16,000 chars + narrative <= 10,000 chars + table/headroom). */
-export const B_SKEL_CHARS = 16_000;
+/** Hard total summary budget (28,000 chars = 7,000 tok4; skeleton <= 13,500 chars + narrative <= 10,000 chars + table/headroom). */
+export const B_SKEL_CHARS = 13_500;
 export const B_NARR_CHARS = 10_000;
 export const SUMMARY_HARD_CHARS = 28_000;
 
@@ -54,8 +55,8 @@ const newest = (xs: string[], n: number): string[] => (xs.length > n ? [`[… ${
 const H = "[0-9a-z]{10}"; // a handle, see handleFor
 /** Row time: UTC for new rows, with local times and turn numbers accepted from older persisted summaries. */
 const W = "turn \\d+|\\d\\d-\\d\\d \\d\\d:\\d\\d(?: UTC)?";
-const CMD_ROW = new RegExp(`^\`(.*)\` -> [^(]*\\((${W}), (${H})\\)$`);
-const OTHER_ROW = new RegExp(`^(\\S+) (.*) \\((${W}), (${H})\\)$`);
+const CMD_ROW = new RegExp(`^\`(.*)\` -> [^(]*\\((${W}), (${H})\\)(?: \\(×\\d+\\))?$`);
+const OTHER_ROW = new RegExp(`^(\\S+) (.*) \\((${W}), (${H})\\)(?: \\(×\\d+\\))?$`);
 const FILE_ROW = /^- (.*) \(([^()]*)\)$/;
 const FILE_OP = new RegExp(`^(\\S+): (${H})$`);
 const TABLE_ROW = new RegExp(`^- (${H}) · (\\S+)((?: [^·]*?)?)(?: · (${W}))?(?: · (.*))?$`);
@@ -563,28 +564,35 @@ function collapseRepeats(items: string[], sigOf: (s: string) => string): string[
  * they fit usersFirst) and the newest (users) verbatim; the ones between shortened to one line (usersShort, newest first); the rest
  * counted. A request already shortened stays as it is.
  */
-function mergeUsers(prev: Items, now: string[]): { lines: string[]; omitted: number } {
+function mergeUsers(prev: Items, now: string[], maxChars = BUDGET.users + BUDGET.usersFirst + BUDGET.usersShort): { lines: string[]; omitted: number } {
 	const pn = prev.nums ?? prev.items.map((_, i) => prev.omitted + i + 1);
 	const last = Math.max(prev.omitted + prev.items.length, pn.at(-1) ?? 0);
 	const all = [...prev.items.map((t, i) => ({ t, n: pn[i] })), ...now.map((t, i) => ({ t, n: last + i + 1 }))];
+	// Keep the opening task request (#1) verbatim, allocate a dedicated share for shortened middle requests, and fill newest requests
+	const capFirst = BUDGET.usersFirst;
+	const availRest = Math.max(400, maxChars - Math.min(capFirst, (all[0]?.t.length ?? 0) + 1));
+	const capShort = maxChars < BUDGET.users + BUDGET.usersFirst + BUDGET.usersShort
+		? Math.min(BUDGET.usersShort, Math.max(280, Math.floor(availRest * 0.30)))
+		: BUDGET.usersShort;
+	const capNewest = Math.min(BUDGET.users, Math.max(400, availRest - capShort));
 	const keep = new Map<number, string>(); // index in all -> line text
 	let used = 0;
 	for (let i = 0; i < all.length && all[i].n <= FIRST_REQUESTS && !all[i].t.startsWith(SHORT_MARK); i++) {
-		if (used + all[i].t.length + 1 > BUDGET.usersFirst) break;
+		if (used + all[i].t.length + 1 > capFirst) break;
 		used += all[i].t.length + 1;
 		keep.set(i, all[i].t);
 	}
 	used = 0;
 	let k = all.length - 1;
 	for (; k >= 0 && !keep.has(k); k--) {
-		if (all[k].t.startsWith(SHORT_MARK) || (used + all[k].t.length + 1 > BUDGET.users && k < all.length - 1)) break; // the newest always stays
+		if (all[k].t.startsWith(SHORT_MARK) || (used + all[k].t.length + 1 > capNewest && k < all.length - 1)) break; // the newest always stays
 		used += all[k].t.length + 1;
 		keep.set(k, all[k].t);
 	}
 	used = 0;
 	for (; k >= 0 && !keep.has(k); k--) {
 		const l = all[k].t.startsWith(SHORT_MARK) ? all[k].t : SHORT_MARK + clip(all[k].t, SHORT_CHARS);
-		if (used + l.length + 8 > BUDGET.usersShort) break;
+		if (used + l.length + 8 > capShort) break;
 		used += l.length + 8;
 		keep.set(k, l);
 	}
@@ -658,9 +666,11 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 	const calls = toolCallIndex(prefix);
 	const results = new Map<string, Block>();
 	for (const b of prefix) if (b.kind === "toolResult") results.set(b.msg.toolCallId, b);
+	const sup = supersededIndices(prefix, calls);
 	const users: string[] = [];
 	const files = new Map<string, Map<string, string | null>>(); // path -> tool -> handle of its latest result
-	const cmds: string[] = [];
+	interface CmdEntry { line: string; norm: string; toks: Set<string>; isError: boolean }
+	const cmdEntries: CmdEntry[] = [];
 	const others: string[] = []; // tools with neither a command nor a path (web fetch, pathless grep, custom tools)
 	const tableHandles = new Set<string>(); // handles already shown in ## Folded outputs with outcome & hint: do not duplicate in Other tool calls
 	for (const line of tableText.split("\n")) {
@@ -689,7 +699,13 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 				const tag = res ? ` (${whenLabel(blockTime(res), res.userTurn)}${res.entryId ? ", " + handleFor(res.entryId) : ""})` : ""; // every result is recallable, so every one gets its handle
 				const d = cdDirOf(String(a.command ?? ""));
 				if (d && shared.has(d)) usedDirs.add(d);
-				cmds.push(`\`${shortArgs({ command: String(a.command ?? "") }, BUDGET.cmdChars, shared)}\` -> ${status}${tag}`);
+				const norm = normalizeCallArgs(a);
+				cmdEntries.push({
+					line: `\`${shortArgs({ command: String(a.command ?? "") }, BUDGET.cmdChars, shared)}\` -> ${status}${tag}`,
+					norm,
+					toks: argTokens(norm),
+					isError: !!res?.msg.isError || (!!m && m[1] !== "0"),
+				});
 			} else if (typeof a.path === "string" || typeof a.file_path === "string") {
 				const p = String(a.path ?? a.file_path);
 				if (!files.has(p)) files.set(p, new Map());
@@ -706,13 +722,40 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 				now.push({ handle: handleFor(res.entryId), tool: c.name, args: shortArgs(a, 60, shared), turn: res.userTurn, at: blockTime(res) });
 				nowText.push(resText);
 			}
-			if (res?.msg.isError) errors.push(`- ${c.name} ${shortArgs(a)}: ${clip(resText, 200)}`);
+			// Drop S1-resolved errors from ## Errors so unresolved/active errors survive BUDGET.errorLines
+			if (res?.msg.isError && !sup.s1.has(res.idx)) errors.push(`- ${c.name} ${shortArgs(a)}: ${clip(resText, 200)}`);
 		}
 	}
+	// Collapse S1 error retries, S2 exact repeats, and failed retry bursts to newest/resolving handle with (×N) (never merge distinct successful commands)
+	const cmdAbsorbed = new Uint8Array(cmdEntries.length);
+	const cmdCounts = new Uint16Array(cmdEntries.length).fill(1);
+	for (let i = 0; i < cmdEntries.length - 1; i++) {
+		const a = cmdEntries[i];
+		for (let j = i + 1; j < cmdEntries.length; j++) {
+			const b = cmdEntries[j];
+			const exact = a.norm.length >= 2 && a.norm === b.norm;
+			const sim = exact ? 1 : tokenJaccard(a.toks, b.toks);
+			const s1Match = a.isError && !b.isError && (exact || sim >= 0.70);
+			const s2Match = a.norm.length >= 4 && exact && !b.isError;
+			const s3ErrBurst = a.isError && j - i <= 10 && (exact || sim >= 0.50);
+			if (s1Match || s2Match || s3ErrBurst) {
+				cmdAbsorbed[i] = 1;
+				cmdCounts[j] += cmdCounts[i];
+				break;
+			}
+		}
+	}
+	const cmds: string[] = [];
+	for (let i = 0; i < cmdEntries.length; i++) {
+		if (cmdAbsorbed[i]) continue;
+		const n = cmdCounts[i];
+		const line = cmdEntries[i].line;
+		cmds.push(n > 1 && !/\(×\d+\)$/.test(line) ? `${line} (×${n})` : line);
+	}
 	const prev = parseSummary(previous);
-	// Starvation-free water-filling over B_SKEL_CHARS = 16,000 chars
+	// Starvation-free water-filling over B_SKEL_CHARS = 13,500 chars (honors wf.users and realistic entity/index demands)
 	const pinnedAll = extractPinnedConstraints(users, prev.pinned.items, BUDGET.pinned);
-	const mu = mergeUsers(prev.users, users);
+	const muFull = mergeUsers(prev.users, users);
 	const merged = new Map<string, FileRow>(prev.files.rows.map((r) => [r.path, r]));
 	for (const [path, ops] of files) {
 		const ex = merged.get(path);
@@ -720,6 +763,10 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 		merged.set(path, { path, ops: new Map([...(ex?.ops ?? []), ...[...ops].filter(([t, h]) => h !== null || !ex?.ops.has(t))]) });
 	}
 	const fileText = [...merged.values()].map((r) => `- ${r.path} (${[...r.ops].map(([t, h]) => (h ? `${t}: ${h}` : t)).join(", ")})`);
+	const dedupCmds = collapseRepeats([...prev.cmds.items, ...cmds], (l) => {
+		const body = l.replace(/\s+\([^)]*\)(?:\s+\(×\d+\))?$/, "").replace(/ -> .+$/, "");
+		return body.length >= 6 ? body : l; // keep ultra-short 2-char commands distinct across compactions
+	});
 	const prevOthers = tableHandles.size ? prev.others.items.filter((l) => { const m = OTHER_ROW.exec(l); return !m || !tableHandles.has(m[4]); }) : prev.others.items;
 	const dedupOthers = collapseRepeats([...prevOthers, ...others], (l) => l.replace(/\s+\([^)]*\)(?:\s+\(×\d+\))?$/, ""));
 	const dedupErrors = collapseRepeats([...prev.errors.items, ...errors], (l) => l.replace(/\b\d+\b/g, "<N>").replace(/\s+\(×\d+\)$/, "").slice(0, 120));
@@ -731,20 +778,24 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 				`To use what an output said, ${RECALL_TOOL} it (grep/range for a part; grep alone searches every earlier output) rather than re-running or re-reading (results may differ). Folded blocks later in the conversation work the same way.`;
 	const fixedChars = SUMMARY_MARK.length + introLine.length + 280; // headings overhead
 	const sumLen = (xs: string[]) => xs.reduce((a, s) => a + s.length + 1, 0);
+	const prevHandles = handleRowsOf(previous).length;
+	const entDemand = Math.min(BUDGET.entities, Math.max(200, (now.length + prevHandles) * 45 + sumLen(prev.entities.items)));
+	const idxDemand = Math.min(INDEX_TOKENS * 4, Math.max(200, (now.length + prevHandles) * 70));
 	const wf = allocateWaterFill([
-		{ key: "pinned", floor: Math.min(800, sumLen(pinnedAll)), ceil: BUDGET.pinned, weight: 1.5, demand: sumLen(pinnedAll) },
-		{ key: "users", floor: 1200, ceil: BUDGET.users + BUDGET.usersFirst + BUDGET.usersShort, weight: 2.0, demand: sumLen(mu.lines) },
-		{ key: "files", floor: 1000, ceil: BUDGET.files, weight: 1.5, demand: sumLen(fileText) },
-		{ key: "cmds", floor: 800, ceil: BUDGET.cmds, weight: 1.2, demand: sumLen(prev.cmds.items) + sumLen(cmds) },
+		{ key: "pinned", floor: Math.min(600, sumLen(pinnedAll)), ceil: BUDGET.pinned, weight: 1.5, demand: sumLen(pinnedAll) },
+		{ key: "users", floor: 1000, ceil: BUDGET.users + BUDGET.usersFirst + BUDGET.usersShort, weight: 2.0, demand: sumLen(muFull.lines) },
+		{ key: "files", floor: 900, ceil: BUDGET.files, weight: 1.5, demand: sumLen(fileText) },
+		{ key: "cmds", floor: 800, ceil: BUDGET.cmds, weight: 1.2, demand: sumLen(dedupCmds) },
 		{ key: "others", floor: 400, ceil: BUDGET.others, weight: 0.8, demand: sumLen(dedupOthers) },
-		{ key: "errors", floor: 600, ceil: BUDGET.errors, weight: 1.0, demand: sumLen(dedupErrors) },
-		{ key: "entities", floor: 800, ceil: BUDGET.entities, weight: 1.5, demand: BUDGET.entities },
-		{ key: "index", floor: 600, ceil: INDEX_TOKENS * 4, weight: 1.0, demand: INDEX_TOKENS * 4 },
+		{ key: "errors", floor: 500, ceil: BUDGET.errors, weight: 1.0, demand: sumLen(dedupErrors) },
+		{ key: "entities", floor: Math.min(600, entDemand), ceil: BUDGET.entities, weight: 1.5, demand: entDemand },
+		{ key: "index", floor: Math.min(500, idxDemand), ceil: INDEX_TOKENS * 4, weight: 1.0, demand: idxDemand },
 	], Math.max(4_000, B_SKEL_CHARS - fixedChars));
 
+	const mu = sumLen(muFull.lines) > wf.users ? mergeUsers(prev.users, users, wf.users) : muFull;
 	const pinned = extractPinnedConstraints(users, prev.pinned.items, Math.max(200, wf.pinned));
 	const mf = mergeItems(fileText, [], prev.files.omitted, BUDGET.lines, Math.max(200, wf.files), (l) => FILE_ROW.exec(l)?.[1]);
-	const mc = mergeItems(prev.cmds.items, cmds, prev.cmds.omitted, BUDGET.lines, Math.max(200, wf.cmds));
+	const mc = mergeItems(dedupCmds, [], prev.cmds.omitted, BUDGET.lines, Math.max(200, wf.cmds), null);
 	const mo = mergeItems(dedupOthers, [], prev.others.omitted, BUDGET.lines, Math.max(150, wf.others), null);
 	const me = mergeItems(dedupErrors, [], prev.errors.omitted, BUDGET.errorLines, Math.max(150, wf.errors), null);
 
@@ -844,7 +895,7 @@ export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number,
 			`pinned constraints, requests, files touched, commands with exit codes, errors and handle directory, so do NOT repeat those lists. ` +
 			`When referencing an output or active entity, cite its canonical key/handle from <active-entities> or exact command/path so look-alike runs stay distinguishable. Output only these markdown sections:\n` +
 			`## Active state & async tasks (running subagents, open workflows, pending checks, blockers)\n` +
-			`## Decisions and rationale\n## Current state of the work\n## Open todos / next steps\n## Key facts to remember (exact values, paths, identifiers, results the work still depends on)\n` +
+			`## Decisions and rationale (include rejected alternatives and why so they are not retried)\n## Current state of the work\n## Open todos / next steps\n## Key facts to remember (exact numeric metrics, thresholds, interface signatures, paths, identifiers, and results the work still depends on)\n` +
 			merge +
 			`Be concrete and keep exact paths, names and numbers. Stay under about ${words} words` +
 			(previous ? ` (a hard limit: the previous narrative and the conversation together say more, so compress: keep what the work still depends on, drop how it got there and whatever is finished)` : "") +
@@ -934,7 +985,9 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, ti
 	const file = p.fileRecall; // zip_recall hidden by an allowlist: the summary names the recall files instead
 	const table = handleTable(rows, prev, file);
 	const sk = skeleton(prefix.filter((b) => b.kind !== "summary"), prev, table ?? "", file);
-	const nb = clamp(p.summaryTokensPlanned - tok4(sk.text), 300, NARRATIVE_MAX);
+	// Convert calibrated plan budget back to unscaled tok4 before subtracting tok4(sk.text) so scale.c > 1 never starves the narrative
+	const plannedTok4 = Math.max(p.summaryTokensPlanned, Math.min(SUMMARY_HARD_CAP, Math.round(p.summaryTokensPlanned * (p.scale?.c || 1))));
+	const nb = clamp(plannedTok4 - tok4(sk.text), 300, NARRATIVE_MAX);
 	const prevAt = prefix[0]?.kind === "summary" ? Number(prefix[0].msg.timestamp) || 0 : 0;
 	const prevNarr = previousNarrative(prev, prevAt, Math.min(B_NARR_CHARS, narrativeWords(nb, true) * PREV_CHARS_PER_WORD));
 	const nar = await narrative(prefix, ctx, nb, signal, prevNarr, timeoutMs, sk.topEntities);

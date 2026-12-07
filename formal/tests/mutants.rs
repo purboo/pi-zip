@@ -149,7 +149,7 @@ fn lw_summary_call_is_priced() {
 #[test]
 fn lw_plan_step_call_is_pinned_both_ways() {
     caught_all("lw1", "plan.ts", &[("gate(\"plan\", real(ctxEst), real(ctxAfterFolds - pre[k] + S(pre[k])), room, call,", "gate(\"plan\", real(ctxEst), real(ctxAfterFolds - pre[k] + S(pre[k])), room, 0,", 1)], &["LW"], &summary_prepared_away("prompt +1h").replacen(" interactive", " print", 1));
-    caught_all("lw2", "plan.ts", &[("const t = lawTerms(B, A, P, room, pr, g, 0, A, keep, h), D = B - A;", "const t = lawTerms(B, A, P, room, pr, g, 1000, A, keep, h), D = B - A;", 1)], &["LW"], &fold_and_recall());
+    caught_all("lw2", "plan.ts", &[("const t = lawTerms(B, A, P, room, pr, g, 0, T, keep, h, burstQ0), D = B - A;", "const t = lawTerms(B, A, P, room, pr, g, 1000, T, keep, h, burstQ0), D = B - A;", 1)], &["LW"], &fold_and_recall());
 }
 
 /// Never wait (0.4.0 step 4): a turn_end whose plan wants a summary that is not ready takes its folds alone and produces the summary in
@@ -216,7 +216,7 @@ fn na_native_door_takes_a_ready_summary() {
 /// Production availability is now an explicit NR excuse. Overlapping calls are a separate safety property.
 #[test]
 fn one_call_and_one_timer() {
-    let trace = lines(&["world explicit known ttl=300 true=300 survival=none c=1 sys=3000 window=200000 nonative interactive slow", "prompt", "say 300K", "prompt +1h", "say 100", "prompt +1h", "call npm 100", "say 100"]);
+    let trace = lines(&["world explicit known ttl=300 true=300 survival=none c=1 sys=3000 window=200000 nonative interactive slow", "prompt", "say 90K", "prompt +1h", "say 100", "prompt +1h", "call npm 100", "say 100"]);
     caught("producer-overlap", "run.ts", "if (!futureOnly && (!this.bg || this.bg.aborted)) this.startBg(w.p, ctx);", "if (!futureOnly && (!this.bg || this.bg.aborted)) { this.startBg(w.p, ctx); this.bg = null; this.startBg(w.p, ctx); }", "OC", &trace);
     let warming = trace.replace("interactive slow", "interactive warming");
     caught("producer-timers", "run.ts", "if (!decision) this.cancelTimer();", "void 0;", "OC", &warming);

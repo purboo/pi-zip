@@ -716,6 +716,7 @@ pub fn spec_prices(r: &R, g: &Grid) -> Option<Prices> {
 pub struct EditSizes {
     pub b: f64,
     pub a: f64,
+    pub t_suf: f64,
     pub d_folds: f64,
     pub sum: f64,
     pub read: f64,
@@ -745,7 +746,23 @@ pub fn edit_sizes(r: &R, i: usize) -> Option<EditSizes> {
         (true, Some(c)) => (c.input, c.output),
         (true, None) => ((b - a - d_folds + sum - r.st[i - 1].prev_sum).max(0.0), sum),
     };
-    Some(EditSizes { b, a, d_folds, sum, read, written })
+    let mut untouched = 0.0_f64;
+    if sum == 0.0 && !new_f.is_empty() {
+        let view_sum: f64 = t.view.iter().map(|m| m.tok).sum();
+        let sys = (a - view_sum).max(0.0);
+        let mut before_first = 0.0_f64;
+        let mut found = false;
+        for m in &t.view {
+            if m.ph && m.id.as_deref().is_some_and(|id| new_f.contains(id)) {
+                found = true;
+                break;
+            }
+            before_first += m.tok;
+        }
+        if found { untouched = sys + before_first; }
+    }
+    let t_suf = if sum > 0.0 { a } else { (a - untouched).max(0.0) };
+    Some(EditSizes { b, a, t_suf, d_folds, sum, read, written })
 }
 
 /// Ok(()) when the edit request i carries new pays in the law's own model, at the class ratios and the request's real sizes, the
@@ -779,12 +796,12 @@ pub fn pays_fully(r: &R, i: usize) -> Result<(), String> {
         return Err(format!("{} plan at P={}: B={:.0} A={:.0} (real){}: the edit makes the request larger", g.at, g.p, e.b, e.a, if e.sum > 0.0 { format!(", a summary of {:.0}", e.sum) } else { String::new() }));
     }
     let t = if let Some(step) = guarded {
-        let mut t = with_tail(law(e.b, e.a, g.p, room, Some(pr), gg, 0.0, e.a), e.b, e.a, room, pr, step.keep);
+        let mut t = with_tail(law(e.b, e.a, g.p, room, Some(pr), gg, 0.0, e.t_suf), e.b, e.a, room, pr, step.keep);
         let effective = t.k - t.eta * (e.b - e.a);
         let paid = pr.r * (step.rent.unwrap_or(0.0) + e.b - e.a);
         t.ok = e.a < e.b && (effective <= 0.0 || paid >= effective || (t.ok && paid >= effective / 10.0));
         t
-    } else { law(e.b, e.a, g.p, room, Some(pr), gg, call, e.a) };
+    } else { law(e.b, e.a, g.p, room, Some(pr), gg, call, e.t_suf) };
     let mut sum_txt = if e.sum > 0.0 { format!(", a summary of {:.0} (its call read {:.0} and wrote {:.0})", e.sum, e.read, e.written) } else { String::new() };
     // what the planner itself evaluated (its estimates), for the diagnosis
     if let Some(p) = g.actual() {
@@ -1201,7 +1218,12 @@ pub fn law_mismatch(r: &R, i: usize) -> Option<String> {
             Class::Automatic => "automatic",
         };
         let pcls = g.pr.as_ref().map(|p| p.cls.as_str()).unwrap_or("");
-        if (pr.r - want.r).abs() > 1e-9 || (pr.w - want.w).abs() > 1e-9 || (pr.out - want.out).abs() > 1e-9 || pcls != cls {
+        let learned = g.pr.as_ref().is_some_and(|p| p.src == "learned");
+        if learned {
+            if !(pr.r > 0.0 && pr.w >= pr.r && pr.out > 0.0 && pcls == cls) {
+                return Some(format!("{} learned prices {pcls} r={} w={} out={} invalid for {cls}", g.at, pr.r, pr.w, pr.out));
+            }
+        } else if (pr.r - want.r).abs() > 1e-9 || (pr.w - want.w).abs() > 1e-9 || (pr.out - want.out).abs() > 1e-9 || pcls != cls {
             return Some(format!(
                 "{} prices {pcls} r={} w={} out={}; the class ratios of the {cls} cache{} are r={} w={} out={}",
                 g.at,

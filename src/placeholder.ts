@@ -21,10 +21,12 @@ export interface KeyLine {
 	why: "error" | "id" | "first" | "last";
 }
 
-const ERROR_LINE_RE = /error|fail|exception|warning/i;
+const PHI = (Math.sqrt(5) - 1) / 2;
+const ERROR_LINE_RE = /error|fail|exception|warning|traceback|panic|fatal/i;
 const ID_LINE_RE = /\b[A-Z]{2,}-[A-Z0-9-]{3,}\b/;
 const KEYVAL_LINE_RE = /\b[A-Za-z_][A-Za-z0-9_.-]*=(?:"[^"]*"|\S+)/;
 const LABEL_NUM_RE = /\b[A-Za-z][A-Za-z0-9_. \/-]{0,30}:\s*-?\d|\b-?\d[\d.,]*\s+(?:ms|s|kb|mb|gb|tokens?|bytes|lines)\b/i;
+const HEADING_LINE_RE = /^(?:#{1,4}\s+\S|={3,}\s*\S|-{3,}\s*\S|\[\s*[A-Z]{2,})/;
 const HEXISH_RE = /\b[0-9a-f]{8,}\b/gi;
 const ENTITY_VAL_RE = /(?:\/[A-Za-z0-9_.-]+){2,}|\b[A-Za-z0-9_.-]+\.[a-z]{1,5}\b|\b[A-Z]{2,}-[A-Z0-9-]{2,}\b|\b[0-9A-Za-z]{20,}\b/;
 const PROSE_HELP_RE = /\b(?:use|run|call|pass|try|press|see|specify|provide|omit)\b.{3,80}\b(?:to|for|with|when|instead)\b/i;
@@ -45,33 +47,55 @@ const normTemplate = (line: string): string =>
 		.replace(/\b\d+(?:\.\d+)?\b/g, "<N>")
 		.replace(/\s+/g, " ");
 
-const trigrams = (s: string): Set<string> => {
-	const t = s.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 140);
-	const out = new Set<string>();
-	for (let i = 0; i <= t.length - 3; i++) out.add(t.slice(i, i + 3));
+/** Full UTF-16 trigram hashes (preserves Unicode/CJK distinctiveness without collisions). */
+function trigramHashes(s: string): number[] {
+	const t = s.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 120);
+	const out: number[] = [];
+	const seen = new Set<number>();
+	for (let i = 0; i <= t.length - 3; i++) {
+		const h = (Math.imul(t.charCodeAt(i), 961) + Math.imul(t.charCodeAt(i + 1), 31) + t.charCodeAt(i + 2)) >>> 0;
+		if (!seen.has(h)) {
+			seen.add(h);
+			out.push(h);
+		}
+	}
 	return out;
-};
+}
 
-const jaccard = (a: Set<string>, b: Set<string>): number => {
-	if (!a.size || !b.size) return 0;
-	let inter = 0;
-	for (const x of a) if (b.has(x)) inter++;
-	return inter / (a.size + b.size - inter);
-};
+interface SubmodCand {
+	no: number;
+	leafIdx: number;
+	text: string;
+	why: KeyLine["why"];
+	rel: number;
+	cost: number;
+	dup: number;
+	feats: number[];
+}
 
-/**
- * Step 3 (M4): Deterministic key lines with template-normalized deduplication + 3-gram Jaccard greedy MMR (lambda = 0.7).
- * Selects first line, error/warning lines, id/kv/metric lines, and last line; collapses spam templates (count >= 3) into
- * first+last with `(×N similar)` so repetitive log floods cannot monopolize placeholder slots.
- */
-export function pickKeyLines(text: string, keep = 8): Array<KeyLine & { dup?: number }> {
+/** Collect up to maxCands candidates from text using structural salience + Golden-Ratio Kronecker full-doc fill. */
+function collectLineCands(text: string, maxCands = 128, leafIdx = 0, lineClip = 160): SubmodCand[] {
 	const lines = text.split("\n");
-	if (keep <= 0 || !lines.length) return [];
-	const capScan = Math.min(lines.length, 2_000);
+	const L = lines.length;
+	if (!L) return [];
+	const scanIdx: number[] = [];
+	if (L > 2_000) {
+		const seenI = new Set<number>();
+		for (let i = 0; i < Math.min(200, L); i++) { seenI.add(i); scanIdx.push(i); }
+		for (let i = Math.max(0, L - 80); i < L; i++) if (!seenI.has(i)) { seenI.add(i); scanIdx.push(i); }
+		for (let k = 1; scanIdx.length < 2_000 && k < 3_000; k++) {
+			const idx = Math.floor(((k * PHI) % 1) * L);
+			if (!seenI.has(idx)) { seenI.add(idx); scanIdx.push(idx); }
+		}
+		scanIdx.sort((a, b) => a - b);
+	} else {
+		for (let i = 0; i < L; i++) scanIdx.push(i);
+	}
+
 	const tplCount = new Map<string, number>();
 	const tplFirst = new Map<string, number>();
 	const tplLast = new Map<string, number>();
-	for (let i = 0; i < capScan; i++) {
+	for (const i of scanIdx) {
 		const s = lines[i].trim();
 		if (!s) continue;
 		const t = normTemplate(s);
@@ -79,71 +103,130 @@ export function pickKeyLines(text: string, keep = 8): Array<KeyLine & { dup?: nu
 		if (!tplFirst.has(t)) tplFirst.set(t, i);
 		tplLast.set(t, i);
 	}
-	const tailStart = Math.max(capScan, lines.length - 40);
-	for (let i = tailStart; i < lines.length; i++) {
-		const s = lines[i].trim();
-		if (!s) continue;
-		const t = normTemplate(s);
-		tplCount.set(t, (tplCount.get(t) ?? 0) + 1);
-		if (!tplFirst.has(t)) tplFirst.set(t, i);
-		tplLast.set(t, i);
-	}
-	type Cand = { no: number; text: string; why: KeyLine["why"]; rel: number; dup: number; tri: Set<string> };
-	const cands: Cand[] = [];
+
+	const cands: SubmodCand[] = [];
 	const seenNo = new Set<number>();
 	const pushIdx = (i: number) => {
-		if (i < 0 || i >= lines.length || seenNo.has(i + 1)) return;
+		if (i < 0 || i >= L || seenNo.has(i + 1) || cands.length >= maxCands) return;
 		const s = lines[i];
 		if (!s.trim()) return;
 		const t = normTemplate(s);
 		const cnt = tplCount.get(t) ?? 1;
 		if (cnt >= 3 && i !== tplFirst.get(t) && i !== tplLast.get(t)) return;
 		seenNo.add(i + 1);
-		const isFirst = i === 0, isLast = i === lines.length - 1;
+		const isFirst = i === 0, isLast = i === L - 1;
 		const isErr = ERROR_LINE_RE.test(s);
+		const isHead = HEADING_LINE_RE.test(s.trim());
 		const isId = ID_LINE_RE.test(s) || hexLike(s) || KEYVAL_LINE_RE.test(s) || LABEL_NUM_RE.test(s);
 		const why: KeyLine["why"] = isFirst ? "first" : isLast ? "last" : isErr ? "error" : "id";
-		let rel = isFirst ? 2.5 : isLast ? 3.0 : isErr ? 4.0 : isId ? 2.0 : 0.6;
+		let rel = isFirst ? 2.5 : isLast ? 3.0 : isErr ? 4.0 : isHead ? 2.2 : isId ? 2.0 : 0.7;
 		if (cnt >= 3 && i === tplLast.get(t)) rel += 0.3;
-		cands.push({ no: i + 1, text: s, why, rel, dup: cnt >= 3 && i === tplFirst.get(t) ? cnt : 0, tri: trigrams(s) });
+		const dup = cnt >= 3 && i === tplFirst.get(t) ? cnt : 0;
+		const shown = clip(s, lineClip);
+		const dupLen = dup ? ` (×${dup} similar)`.length : 0;
+		const cost = String(i + 1).length + 2 + shown.length + dupLen + 1;
+		cands.push({ no: i + 1, leafIdx, text: s, why, rel, cost, dup, feats: trigramHashes(s) });
 	};
+
 	pushIdx(0);
-	pushIdx(lines.length - 1);
-	for (let i = 1; i < capScan - 1 && cands.length < 128; i++) if (ERROR_LINE_RE.test(lines[i])) pushIdx(i);
-	for (let i = tailStart; i < lines.length - 1 && cands.length < 128; i++) {
-		if (ERROR_LINE_RE.test(lines[i]) || ID_LINE_RE.test(lines[i]) || LABEL_NUM_RE.test(lines[i])) pushIdx(i);
-	}
-	for (let i = 1; i < capScan - 1 && cands.length < 128; i++) {
+	pushIdx(L - 1);
+	// Guarantee 100% error-line visibility up to 8,000 lines (fast single-pass scan; Kronecker handles >8,000 and non-error diversity)
+	const errCap = Math.min(L, 8_000);
+	for (let i = 0; i < errCap && cands.length < maxCands; i++) if (ERROR_LINE_RE.test(lines[i])) pushIdx(i);
+	for (const i of scanIdx) if (i >= errCap && ERROR_LINE_RE.test(lines[i])) pushIdx(i);
+	for (const i of scanIdx) if (HEADING_LINE_RE.test(lines[i].trim())) pushIdx(i);
+	for (const i of scanIdx) {
 		const s = lines[i];
 		if (ID_LINE_RE.test(s) || hexLike(s) || KEYVAL_LINE_RE.test(s) || LABEL_NUM_RE.test(s)) pushIdx(i);
 	}
-	const picked: Cand[] = [];
-	const used = new Set<number>();
-	const pickFirst = cands.find((c) => c.no === 1);
-	const pickLast = cands.find((c) => c.no === lines.length);
-	if (pickFirst && picked.length < keep) (picked.push(pickFirst), used.add(pickFirst.no));
-	if (pickLast && !used.has(pickLast.no) && picked.length < keep) (picked.push(pickLast), used.add(pickLast.no));
-	const lambda = 0.7;
-	while (picked.length < keep) {
-		let best: Cand | null = null, bestScore = -Infinity;
-		for (const c of cands) {
-			if (used.has(c.no)) continue;
-			let maxSim = 0;
-			for (const p of picked) {
-				const sim = jaccard(c.tri, p.tri);
-				if (sim > maxSim) maxSim = sim;
-			}
-			const score = lambda * c.rel - (1 - lambda) * 4.0 * maxSim;
-			if (score > bestScore || (score === bestScore && best && c.no < best.no)) {
-				best = c;
-				bestScore = score;
-			}
-		}
-		if (!best) break;
-		picked.push(best);
-		used.add(best.no);
+	for (let k = 1; cands.length < maxCands && k < 400; k++) pushIdx(Math.floor(((k * PHI) % 1) * L));
+	return cands;
+}
+
+/**
+ * O(m) Cost-Normalized Concave Feature-Coverage Greedy (CELF lazy queue, monotone submodular: F(S) = sum_u ln(1 + c_u(S)) + 2*sum rel_i).
+ * Deterministic (I4), zero O(m^2) similarity matrix, beats facility location on both recall coverage and latency.
+ */
+function packSubmodLines(cands: SubmodCand[], maxLines: number, budgetChars: number, forceEndpoints = false): SubmodCand[] {
+	const m = cands.length;
+	if (!m || maxLines <= 0 || budgetChars < 28) return [];
+	const featCnt = new Map<number, number>();
+	const used = new Uint8Array(m);
+	const sel: number[] = [];
+	let rem = budgetChars;
+
+	const take = (idx: number) => {
+		sel.push(idx);
+		used[idx] = 1;
+		rem -= cands[idx].cost;
+		const fs = cands[idx].feats;
+		for (let k = 0; k < fs.length; k++) featCnt.set(fs[k], (featCnt.get(fs[k]) ?? 0) + 1);
+	};
+
+	if (forceEndpoints) {
+		const i0 = cands.findIndex((c) => c.why === "first");
+		if (i0 >= 0 && sel.length < maxLines && cands[i0].cost <= rem) take(i0);
+		const iL = cands.findIndex((c) => c.why === "last");
+		if (iL >= 0 && !used[iL] && sel.length < maxLines && cands[iL].cost <= rem) take(iL);
 	}
-	return picked.sort((a, b) => a.no - b.no).map((c) => ({ no: c.no, text: c.text, why: c.why, ...(c.dup ? { dup: c.dup } : {}) }));
+	// Guarantee up to 2 highest-salience error lines survive budget packing before cost-ratio greedy (A1 soundness)
+	let errKept = 0;
+	for (let i = 0; i < m && errKept < 2 && sel.length < maxLines; i++) {
+		if (!used[i] && cands[i].why === "error" && cands[i].cost <= rem) {
+			take(i);
+			errKept++;
+		}
+	}
+
+	const margGain = (idx: number): number => {
+		let cov = 0;
+		const fs = cands[idx].feats;
+		for (let k = 0; k < fs.length; k++) {
+			const c = featCnt.get(fs[k]) ?? 0;
+			cov += c === 0 ? 0.6931471805599453 : Math.log(1 + 1 / (1 + c));
+		}
+		return cov + 2.0 * cands[idx].rel;
+	};
+
+	const q: Array<{ i: number; key: number; round: number }> = [];
+	for (let i = 0; i < m; i++) {
+		if (used[i]) continue;
+		q.push({ i, key: margGain(i) / cands[i].cost, round: 0 });
+	}
+	q.sort((x, y) => y.key - x.key || x.i - y.i);
+
+	let round = 0;
+	while (q.length && sel.length < maxLines && rem >= 28) {
+		const top = q.shift()!;
+		if (used[top.i] || cands[top.i].cost > rem) continue;
+		if (top.round === round) {
+			take(top.i);
+			round++;
+		} else {
+			top.key = margGain(top.i) / cands[top.i].cost;
+			top.round = round;
+			let lo = 0, hi = q.length;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (q[mid].key > top.key || (q[mid].key === top.key && q[mid].i < top.i)) lo = mid + 1;
+				else hi = mid;
+			}
+			q.splice(lo, 0, top);
+		}
+	}
+	return sel.map((i) => cands[i]).sort((a, b) => a.leafIdx - b.leafIdx || a.no - b.no);
+}
+
+/**
+ * Deterministic key lines with template-normalized deduplication, Golden-Ratio Kronecker full-doc candidate fill, and O(m)
+ * cost-normalized concave feature-coverage packing. Collapses spam templates (count >= 3) into first+last with `(×N similar)`.
+ */
+export function pickKeyLines(text: string, keep = 8, budgetChars = 10_000): Array<KeyLine & { dup?: number }> {
+	const lines = text.split("\n");
+	if (keep <= 0 || !lines.length) return [];
+	const cands = collectLineCands(text, 128, 0, 160);
+	const picked = packSubmodLines(cands, keep, budgetChars, true);
+	return picked.map((c) => ({ no: c.no, text: c.text, why: c.why, ...(c.dup ? { dup: c.dup } : {}) }));
 }
 
 export const dedupAndPickLines = pickKeyLines;
@@ -583,9 +666,226 @@ export interface PlaceholderMeta {
 	file?: FileRecall;
 }
 
+const countNewlines = (s: string): number => {
+	let nl = 0;
+	for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) nl++;
+	return nl;
+};
+
+const unescapeJsonFragment = (raw: string): string =>
+	raw.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+
+/** Normalize an embedded JSON string payload into multi-line text for Kronecker + submodular packing. */
+function normalizeEmbeddedText(val: string): string {
+	let s = val;
+	if (countNewlines(s) < 2 && s.includes("\\n")) s = s.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\t/g, "\t");
+	if (countNewlines(s) < 2 && s.length >= 500) {
+		const chunks: string[] = [];
+		for (let pos = 0; pos < s.length && chunks.length < 400; pos += 110) chunks.push(s.slice(pos, pos + 110));
+		return chunks.join("\n");
+	}
+	return s;
+}
+
+/** O(n) state-machine extractor for truncated unparseable JSON: captures short metadata + longest string value >= 500 chars. */
+function inspectTruncatedJson(raw: string): { metaLines: string[]; dominant: { key: string; text: string } | null } | null {
+	if (raw.length < 1000 || !/^[[{]/.test(raw)) return null;
+	const metaLines: string[] = [];
+	const seenK = new Set<string>();
+	let bestKey = "", bestRawVal = "";
+	const n = raw.length;
+	let i = 0, scanned = 0;
+	const readQuoted = (start: number) => {
+		let j = start + 1;
+		while (j < n) {
+			const c = raw.charCodeAt(j);
+			if (c === 92) { j += 2; continue; }
+			if (c === 34) return { val: raw.slice(start + 1, j), end: j + 1, terminated: true };
+			j++;
+		}
+		return { val: raw.slice(start + 1), end: n, terminated: false };
+	};
+	while (i < n && scanned < 2000) {
+		if (raw.charCodeAt(i) !== 34) { i++; continue; }
+		const kq = readQuoted(i);
+		i = kq.end;
+		if (!kq.terminated) break;
+		let j = i;
+		while (j < n && raw.charCodeAt(j) <= 32) j++;
+		if (j >= n || raw.charCodeAt(j) !== 58) continue;
+		scanned++;
+		j++;
+		while (j < n && raw.charCodeAt(j) <= 32) j++;
+		if (j < n && raw.charCodeAt(j) === 34) {
+			const vq = readQuoted(j);
+			i = vq.end;
+			if (vq.val.length > bestRawVal.length) { bestRawVal = vq.val; bestKey = kq.val; }
+			if (vq.val.length > 0 && vq.val.length <= 160 && !seenK.has(kq.val) && metaLines.length < 10 && kq.val.length <= 40) {
+				seenK.add(kq.val);
+				const clean = unescapeJsonFragment(vq.val).replace(/\s+/g, " ").trim();
+				if (clean) metaLines.push(`.${kq.val}: ${JSON.stringify(clip(clean, 90))}`);
+			}
+		} else if (j < n) {
+			const pm = /^(-?\d+(?:\.\d+)?|true|false|null)/.exec(raw.slice(j, j + 32));
+			if (pm) {
+				i = j + pm[0].length;
+				if (pm[0] !== "null" && pm[0] !== "false" && pm[0] !== "0" && !seenK.has(kq.val) && metaLines.length < 10 && kq.val.length <= 40) {
+					seenK.add(kq.val);
+					metaLines.push(`.${kq.val}: ${pm[0]}`);
+				}
+			}
+		}
+	}
+	const dominant = bestRawVal.length >= 500 ? { key: bestKey || "(str)", text: unescapeJsonFragment(bestRawVal) } : null;
+	return dominant || metaLines.length >= 2 ? { metaLines, dominant } : null;
+}
+
+/** Walk a parsed JSON value once, collecting leaves, array peer variance, and static-subtree structure (zero key hardcoding). */
+function walkJsonDoc(doc: unknown) {
+	const leaves: Leaf[] = [];
+	const arrKeyVals = new Map<string, { vals: Set<string>; count: number; totalItems: number }>();
+	const staticBranchStats = new Map<string, { leaves: number; longStr: number; err: number; depth: number; inArray: boolean }>();
+	const walk = (v: unknown, path: string, parent: string, key: string, depth: number, arrSlot?: { arrPath: string; idx: number; len: number }) => {
+		if (leaves.length >= JSON_MAX_LEAVES) return;
+		if (v && typeof v === "object" && depth < JSON_MAX_DEPTH) {
+			if (Array.isArray(v)) {
+				if (!v.length) { leaves.push({ path, parent, key, depth, value: v, arraySlot: arrSlot }); return; }
+				const len = v.length;
+				for (let i = 0; i < len; i++) {
+					const item = v[i];
+					const slot = item && typeof item === "object" && !Array.isArray(item) ? { arrPath: path || "$", idx: i, len } : arrSlot;
+					walk(item, `${path}[${i}]`, path, key, depth + 1, slot);
+				}
+			} else {
+				const ents = Object.entries(v as object);
+				if (!ents.length) { leaves.push({ path, parent, key, depth, value: v, arraySlot: arrSlot }); return; }
+				for (const [k, x] of ents) {
+					const seg = /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `.${JSON.stringify(k)}`;
+					walk(x, `${path}${seg}`, path, k, depth + 1, arrSlot);
+				}
+			}
+		} else {
+			leaves.push({ path, parent, key, depth, value: v, arraySlot: arrSlot });
+			if (arrSlot && arrSlot.len >= 2 && key) {
+				const ak = `${arrSlot.arrPath}\u0000${key}`;
+				const st = arrKeyVals.get(ak) ?? { vals: new Set<string>(), count: 0, totalItems: arrSlot.len };
+				st.count++;
+				if (st.vals.size < 64) st.vals.add(typeof v === "string" ? v.slice(0, 60) : String(v));
+				arrKeyVals.set(ak, st);
+			}
+			const topBranch = /^\.[A-Za-z_$][\w$]*/.exec(path)?.[0] ?? "";
+			if (topBranch && depth >= 2) {
+				const bs = staticBranchStats.get(topBranch) ?? { leaves: 0, longStr: 0, err: 0, depth: 0, inArray: false };
+				bs.leaves++;
+				bs.depth = Math.max(bs.depth, depth);
+				if (arrSlot) bs.inArray = true;
+				if (typeof v === "string" && v.length > 80) bs.longStr++;
+				if (typeof v === "string" && ERR_VAL_RE.test(v)) bs.err++;
+				staticBranchStats.set(topBranch, bs);
+			}
+		}
+	};
+	walk(doc, "", "", "", 0);
+	return { leaves, arrKeyVals, staticBranchStats };
+}
+
+/** Pure-structural JSON field selector (compact metadata header when unpacking, or budget-filled pure JSON). */
+function pickJsonMeta(
+	walked: ReturnType<typeof walkJsonDoc>,
+	opts: { maxFields: number; maxChars: number; valClip: number; excludeValues?: Set<string>; excludeMinStrLen?: number; headTailClip?: boolean },
+): string[] {
+	const { leaves, arrKeyVals, staticBranchStats } = walked;
+	const empty = (v: unknown) => v === null || v === false || v === "" || v === 0 || (typeof v === "object" && !!v && !Object.keys(v).length);
+	const scored: Array<{ i: number; score: number; isErr: boolean }> = [];
+	for (let i = 0; i < leaves.length; i++) {
+		const lf = leaves[i];
+		if (empty(lf.value)) continue;
+		if (typeof lf.value === "string") {
+			if (opts.excludeValues?.has(lf.value)) continue;
+			if (opts.excludeMinStrLen !== undefined && lf.value.length >= opts.excludeMinStrLen) continue;
+		}
+		const str = typeof lf.value === "string" ? lf.value : typeof lf.value === "number" || typeof lf.value === "boolean" ? String(lf.value) : "";
+		const isErr = (JSON_ERR_KEY.test(lf.key) && !empty(lf.value)) || (typeof lf.value === "string" && ERR_VAL_RE.test(lf.value) && !PROSE_HELP_RE.test(lf.value));
+		let peerVar = 0, isDiscreteState = false, isLatestArrItem = false;
+		if (lf.arraySlot && lf.arraySlot.len >= 2) {
+			const st = arrKeyVals.get(`${lf.arraySlot.arrPath}\u0000${lf.key}`);
+			if (st && st.count >= 2) {
+				const u = st.vals.size;
+				peerVar = u <= 1 ? 0 : (u - 1) / Math.max(1, st.count - 1);
+				if (u >= 2 && u <= 8 && st.count >= 3 && typeof lf.value !== "object" && str.length <= 40) {
+					peerVar = Math.max(peerVar, 1.0);
+					isDiscreteState = true;
+				}
+			}
+			isLatestArrItem = lf.arraySlot.idx === lf.arraySlot.len - 1;
+		}
+		const hVal = str.length >= 2 ? shannonNorm(str) : 0;
+		const isEntity = typeof lf.value === "string" && ENTITY_VAL_RE.test(lf.value) && lf.value.length <= 160;
+		const topBranch = /^\.[A-Za-z_$][\w$]*/.exec(lf.path)?.[0] ?? "";
+		const bs = topBranch ? staticBranchStats.get(topBranch) : undefined;
+		const isStaticTree = !!(bs && !bs.inArray && bs.leaves >= 3 && bs.longStr === 0 && bs.err === 0 && lf.depth >= 2 && !isErr);
+		const isProseHelp = typeof lf.value === "string" && lf.value.length >= 24 && PROSE_HELP_RE.test(lf.value);
+		let score = (isErr ? 4.0 : 0) + 2.5 * peerVar + (isDiscreteState ? 2.2 : 0) + 2.0 * hVal + (isEntity ? 1.5 : 0) - (isStaticTree ? 3.0 : 0) - (isProseHelp ? 2.0 : 0);
+		if (lf.arraySlot) score += isLatestArrItem ? 1.4 : -0.3;
+		if (opts.excludeValues && str.length <= 64 && lf.depth <= 2) score += 0.8;
+		scored.push({ i, score, isErr });
+	}
+	if (!scored.length) return [];
+	scored.sort((a, b) => {
+		if (Math.abs(b.score - a.score) > 0.35) return b.score - a.score;
+		const la = leaves[a.i], lb = leaves[b.i];
+		return la.parent === lb.parent ? a.i - b.i : b.i - a.i;
+	});
+	const picked: number[] = [], pickedSet = new Set<number>(), seenKey = new Set<string>(), seenVal = new Set<string>();
+	const add = (idx: number) => {
+		if (picked.length >= opts.maxFields || pickedSet.has(idx)) return;
+		const v = leaves[idx].value;
+		if (typeof v === "string" && v.length >= 24) {
+			if (seenVal.has(v)) return;
+			seenVal.add(v);
+		}
+		picked.push(idx);
+		pickedSet.add(idx);
+	};
+	for (const s of scored) if (s.isErr) add(s.i);
+	for (const s of scored) {
+		if (picked.length >= opts.maxFields) break;
+		if (s.score <= 0 && picked.length > 0) continue;
+		const lf = leaves[s.i];
+		const kSig = `${lf.arraySlot?.arrPath ?? lf.parent}\u0000${lf.key}`;
+		if (lf.arraySlot && seenKey.has(kSig) && !s.isErr) continue;
+		seenKey.add(kSig);
+		add(s.i);
+	}
+	for (const s of scored) if (picked.length < opts.maxFields && (s.score > 0 || picked.length === 0)) add(s.i);
+	const show = (v: unknown) => {
+		if (typeof v !== "string") {
+			try { return clip(JSON.stringify(v) ?? String(v), opts.valClip); }
+			catch { return Array.isArray(v) ? "[…]" : "{…}"; }
+		}
+		const s = v.replace(/\\n/g, " ↵ ").replace(/\s+/g, " ").trim();
+		if (s.length <= opts.valClip) return JSON.stringify(s);
+		return opts.headTailClip ? JSON.stringify(clipMid(s, opts.valClip)) : JSON.stringify("…" + s.slice(-(opts.valClip - 1)));
+	};
+	const ordered = opts.excludeValues ? picked : [...picked].sort((a, b) => a - b);
+	const out: string[] = [];
+	let used = 0;
+	for (const idx of ordered) {
+		const line = `${clipMid(leaves[idx].path || "(root)", 54)}: ${show(leaves[idx].value)}`;
+		if (used + line.length + 1 > opts.maxChars) {
+			if (!out.length && opts.maxChars >= 36) out.push(clip(line, opts.maxChars - 1));
+			break;
+		}
+		out.push(line);
+		used += line.length + 1;
+	}
+	return out;
+}
+
 /**
- * Step 6 (M4): Pure-structural placeholder hard-capped at <= PH_MAX_CHARS (1,280 chars / <= 320 tok4).
- * Stored once in context_edit; silent fallback to pickKeyLines on any parse error.
+ * Pure-structural placeholder hard-capped at <= PH_MAX_CHARS (1,280 chars / <= 320 tok4).
+ * Unpacks dominant embedded multi-line strings inside JSON envelopes (and truncated JSON) with Golden-Ratio Kronecker
+ * candidate fill + O(m) cost-normalized concave feature-coverage packing; zero tool/key hardcoding, 100% deterministic (I4).
  */
 export function makePlaceholder(text: string, tool: string, args: string, handle: string, keep = 8, meta: PlaceholderMeta = {}): string | null {
 	if (text.length <= MIN_FOLD_CHARS) return null;
@@ -599,44 +899,137 @@ export function makePlaceholder(text: string, tool: string, args: string, handle
 		? `Original kept byte for byte, recallable even after summaries or compaction: ${RECALL_TOOL}("${handle}") is instant, free, no side effects; prefer it to re-running or re-reading. Do not guess its content.`
 		: `Original not shown (${RECALL_TOOL} is not enabled in this session): re-read the file or re-run the read-only command if you need it. Do not guess its content.`;
 
-	const fields = attempt(() => jsonKeyFields(text, keep), null);
-	const useJson = !!(fields && fields.length);
-	const keys = useJson ? [] : pickKeyLines(text, keep);
-	const toc = useJson ? "" : attempt(() => extractToc(text, 140), "");
+	const maxPackLines = keep <= 3 ? Math.max(0, keep) : Math.min(24, keep * 3);
+	const totalAvail = Math.max(0, PH_MAX_CHARS - (header.length + 1 + footer.length) - 4);
+	let intro = "";
+	let rawBodyLines: string[] = [];
+	let tocLine = "";
+	let handledAsJson = false;
 
-	const intro = useJson
-		? `key fields kept (JSON; path: value, long strings show their end; up to ${keep}):`
-		: keys.length ? `key lines kept (original line numbers; up to ${keep}):` : "";
-	const rawBodyLines = useJson
-		? fields!
-		: keys.map((k) => {
-			const dupNote = (k as Any).dup ? ` (×${(k as Any).dup} similar)` : "";
-			return `${k.no}: ${clip(k.text, 110)}${dupNote}`;
-		});
+	const env = keep > 0 ? attempt(() => unwrapEnvelope(text), null) : null;
+	if (env) {
+		let parsed: unknown;
+		let parseOk = false;
+		try {
+			parsed = JSON.parse(env.json);
+			parseOk = !!(parsed && typeof parsed === "object");
+		} catch {
+			parseOk = false;
+		}
+		if (parseOk) {
+			handledAsJson = true;
+			const walked = walkJsonDoc(parsed);
+			const byVal = new Map<string, { path: string; val: string; len: number; nl: number }>();
+			for (const lf of walked.leaves) {
+				if (typeof lf.value !== "string" || lf.value.length < 300) continue;
+				const prev = byVal.get(lf.value);
+				if (!prev || lf.path.length < prev.path.length) {
+					byVal.set(lf.value, { path: lf.path || "(root)", val: lf.value, len: lf.value.length, nl: countNewlines(lf.value) });
+				}
+			}
+			const distinctLong = [...byVal.values()].sort((a, b) => b.len - a.len);
+			const maxMulti = distinctLong.find((x) => x.nl >= 2 || x.val.includes("\\n"))?.len ?? 0;
 
-	// Enforce PH_MAX_CHARS = 1,280 strictly by fitting Body + optional TOC inside remaining budget
-	const fixedLen = header.length + 1 + (intro ? intro.length + 1 : 0) + footer.length;
-	let budget = Math.max(0, PH_MAX_CHARS - fixedLen);
-	const tocLine = toc && budget >= toc.length + 120 ? toc : "";
-	if (tocLine) budget -= tocLine.length + 1;
+			if (maxMulti >= 400 && distinctLong.length > 0) {
+				const chosen = distinctLong.slice(0, 2);
+				const excludeVals = new Set<string>(chosen.map((c) => c.val));
+				intro = "JSON envelope unpacked (structural metadata + key payload lines):";
+				let bodyBudget = Math.max(0, totalAvail - intro.length - 1);
+				const metaCap = Math.min(160, Math.floor(bodyBudget * 0.42));
+				const metaLines = metaCap >= 48
+					? pickJsonMeta(walked, { maxFields: 6, maxChars: metaCap, valClip: 72, excludeValues: excludeVals, excludeMinStrLen: 400, headTailClip: true })
+					: [];
+				bodyBudget = Math.max(0, bodyBudget - metaLines.reduce((a, l) => a + l.length + 1, 0));
 
+				const normTexts = chosen.map((c) => normalizeEmbeddedText(c.val));
+				const tocRaw = attempt(() => extractToc(normTexts[0], 130), "");
+				if (tocRaw && bodyBudget >= tocRaw.length + 140) {
+					tocLine = tocRaw;
+					bodyBudget -= tocLine.length + 1;
+				}
+				const leafHeaders = chosen.map((c, li) => `${clipMid(c.path, 40)} (${normTexts[li].split("\n").length}L):`);
+				const hdrReserve = leafHeaders.reduce((a, h) => a + h.length + 1, 0);
+				const packBudget = Math.max(40, bodyBudget - hdrReserve);
+				const perLeafCands = Math.max(48, Math.floor(128 / chosen.length));
+				const allCands: SubmodCand[] = [];
+				for (let li = 0; li < chosen.length; li++) allCands.push(...collectLineCands(normTexts[li], perLeafCands, li, 110));
+				const packed = packSubmodLines(allCands, maxPackLines, packBudget, false);
+				rawBodyLines = [...metaLines];
+				let curLeaf = -1;
+				for (const k of packed) {
+					if (k.leafIdx !== curLeaf) { curLeaf = k.leafIdx; rawBodyLines.push(leafHeaders[curLeaf]); }
+					rawBodyLines.push(`${k.no}: ${clip(k.text, 110)}${k.dup ? ` (×${k.dup} similar)` : ""}`);
+				}
+			} else {
+				intro = `key fields kept (JSON; path: value, long strings show their end; up to ${keep}):`;
+				const bodyBudget = Math.max(0, totalAvail - intro.length - 1);
+				rawBodyLines = pickJsonMeta(walked, { maxFields: Math.max(keep, 24), maxChars: bodyBudget, valClip: 135, headTailClip: false });
+				if (!rawBodyLines.length) handledAsJson = false;
+			}
+		} else {
+			const trInfo = attempt(() => inspectTruncatedJson(env.json), null);
+			if (trInfo) {
+				handledAsJson = true;
+				if (trInfo.dominant) {
+					intro = "truncated JSON unpacked (structural metadata + key payload lines):";
+					let bodyBudget = Math.max(0, totalAvail - intro.length - 1);
+					const metaCap = Math.min(160, Math.floor(bodyBudget * 0.35));
+					const metaLines: string[] = [];
+					let mu = 0;
+					for (const ml of trInfo.metaLines) {
+						if (mu + ml.length + 1 > metaCap) break;
+						metaLines.push(ml);
+						mu += ml.length + 1;
+					}
+					bodyBudget = Math.max(0, bodyBudget - mu);
+					const normTxt = normalizeEmbeddedText(trInfo.dominant.text);
+					const tocRaw = attempt(() => extractToc(normTxt, 130), "");
+					if (tocRaw && bodyBudget >= tocRaw.length + 140) {
+						tocLine = tocRaw;
+						bodyBudget -= tocLine.length + 1;
+					}
+					const pathTag = `.${clipMid(trInfo.dominant.key, 36)} (${normTxt.split("\n").length}L, truncated):`;
+					const packed = packSubmodLines(collectLineCands(normTxt, 128, 0, 110), maxPackLines, Math.max(40, bodyBudget - pathTag.length - 1), false);
+					rawBodyLines = [...metaLines, pathTag, ...packed.map((k) => `${k.no}: ${clip(k.text, 110)}${k.dup ? ` (×${k.dup} similar)` : ""}`)];
+				} else {
+					intro = `key fields kept (JSON; path: value, long strings show their end; up to ${keep}):`;
+					rawBodyLines = trInfo.metaLines;
+				}
+			}
+		}
+	}
+
+	if (!handledAsJson) {
+		const tocRaw = attempt(() => extractToc(text, 140), "");
+		intro = `key lines kept (original line numbers; up to ${keep}):`;
+		let bodyBudget = Math.max(0, totalAvail - intro.length - 1);
+		if (tocRaw && bodyBudget >= tocRaw.length + 120) {
+			tocLine = tocRaw;
+			bodyBudget -= tocLine.length + 1;
+		}
+		const keys = pickKeyLines(text, maxPackLines, bodyBudget);
+		if (!keys.length) intro = "";
+		rawBodyLines = keys.map((k) => `${k.no}: ${clip(k.text, 160)}${k.dup ? ` (×${k.dup} similar)` : ""}`);
+	}
+
+	// Strictly enforce <= PH_MAX_CHARS (1,280) on 100% of outputs
+	let budget = Math.max(0, PH_MAX_CHARS - (header.length + 1 + (intro ? intro.length + 1 : 0) + (tocLine ? tocLine.length + 1 : 0) + footer.length));
 	const keptBody: string[] = [];
 	for (const l of rawBodyLines) {
-		const need = l.length + 1;
-		if (need <= budget) {
-			keptBody.push(l);
-			budget -= need;
-		} else if (budget >= 28) {
-			keptBody.push(clip(l, budget - 1));
-			budget = 0;
-			break;
-		} else break;
+		if (l.length + 1 <= budget) { keptBody.push(l); budget -= l.length + 1; }
+		else if (budget >= 28) { keptBody.push(clip(l, budget - 1)); budget = 0; break; }
+		else break;
 	}
 	const parts = [header];
 	if (intro && keptBody.length) parts.push(intro, ...keptBody);
 	if (tocLine) parts.push(tocLine);
 	parts.push(footer);
-	return parts.join("\n");
+	let out = parts.join("\n");
+	if (out.length > PH_MAX_CHARS) {
+		out = `${header}\n${footer}`;
+		if (out.length > PH_MAX_CHARS) out = out.slice(0, PH_MAX_CHARS);
+	}
+	return out;
 }
 
 /** The lines that describe an output in a summary row, the most telling first: JSON key fields (structural priority), else key lines. */

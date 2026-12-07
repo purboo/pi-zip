@@ -91,19 +91,18 @@ describe("rewrite base T: the law accepts any T <= A; the planner passes T = A",
 		expect(lawTerms(70_000, 40_000, 0, null, ANTH, 2_400, 0, 10_000).K).toBeCloseTo(-3.45 * 30_000); // cold: T is irrelevant
 	});
 
-	test("the planner prices T = A wherever the edit starts; the suffix after the earliest edit is only logged (Tsuf)", () => {
+	test("the planner prices T = Tsuf on warm folds (preserving untouched prefix) and T = A when folds start at the top", () => {
 		const outs = (n: number) => Array.from({ length: n }, (_, t) => [U(`u${t}`, `q${t}`), A(`a${t}`, [`c${t}`]), R(`r${t}`, `c${t}`, 12_000), A(`z${t}`)]).flat();
 		const tail = [U("uP", "prev"), A("aP"), U("uN", "now")];
 		const prose = [U("up", "talk"), AX("x0", 160_000)]; // ~40K tokens nothing can fold
 		const o = { cwd: ".", promptPending: false, coldCap: 45_000, model: { contextWindow: 1_000_000 }, law: { pr: ANTH, g: 2_400, pWarm: 1 }, trace: [] as Any[] };
-		expect(planContext([...prose, ...outs(10), ...tail], o)).toBeNull(); // folds start after the prose: the suffix ~3K would fire, T = A does not
+		expect(planContext([...prose, ...outs(10), ...tail], o)).not.toBeNull(); // folds start after the prose: suffix ~3K < A, so T = Tsuf fires!
 		const t = o.trace.at(-1);
-		expect(t.T).toBe(t.A);
+		expect(t.T).toBe(t.Tsuf);
 		expect(t.Tsuf).toBeLessThan(5_000);
-		expect(editAllowed(t.B, t.A, 1, null, ANTH, 2_400, 0, t.Tsuf)).toBe(true); // what the old suffix rule would have done
 		const late = { ...o, trace: [] as Any[] };
-		expect(planContext([...outs(10), ...prose, ...tail], late)).toBeNull(); // folds start at the top: suffix = A
-		expect(late.trace.at(-1).T).toBe(late.trace.at(-1).A);
+		expect(planContext([...outs(10), ...prose, ...tail], late)).toBeNull(); // folds start at the top: suffix ~= A, still blocked!
+		expect(late.trace.at(-1).T).toBe(late.trace.at(-1).Tsuf);
 		expect(late.trace.at(-1).Tsuf).toBeGreaterThan(40_000);
 	});
 });
@@ -185,7 +184,8 @@ describe("through the extension: the free signal is learned, persisted and used;
 		expect(law.steps.at(-1)).toMatchObject({ at: "guard", ok: true });
 		expect(law.steps.at(-1).K).toBeLessThan(0);
 		expect(Object.keys(law.steps.at(-1))).toEqual(["at", "ok", "B", "A", "T", "Tsuf", "phi", "K", "eta"]);
-		expect(law.steps.at(-1).T).toBe(law.steps.at(-1).A);
+		expect(law.steps.at(-1).T).toBe(law.steps.at(-1).Tsuf);
+		expect(law.steps.at(-1).T).toBeLessThanOrEqual(law.steps.at(-1).A);
 	});
 });
 
@@ -254,26 +254,35 @@ describe("final model (research round 5, final-model.md section 8 tests 1-5)", (
 		expect(ids(p)).toEqual(["r1"]);
 	});
 
-	test("3. T = A: with A ~ 40K, g = 2.4K and the explicit class ratios the first warm fire is at D ~ sqrt(2 g kappa A), not ~ 30K", () => {
+	test("3. T = Tsuf (Prefix-Suffix Theorem 1B): late folds after big prose pay on small Tsuf, while early folds before prose require D ~ sqrt(2 g kappa Tsuf)", () => {
 		const pr = lawPrices("explicit", false)!;
-		const prose = [U("up", "talk"), AX("x0", 112_000)]; // ~28K tokens nothing can fold, BEFORE the outputs: the suffix after the first fold is small
+		const prose = [U("up", "talk"), AX("x0", 112_000)]; // ~28K tokens nothing can fold
 		const outs = (n: number) => Array.from({ length: n }, (_, t) => [U(`u${t}`, `q${t}`), A(`a${t}`, [`c${t}`]), R(`r${t}`, `c${t}`, 4_000), A(`z${t}`)]).flat();
 		const tail = [U("uP", "prev"), A("aP"), U("uN", "now")];
-		let first: Any = null, before: Any = null;
-		for (let n = 20; n <= 80 && !first; n++) {
+		// Folds AFTER prose: Tsuf is small (< 0.4 * A) so warm fold fires early at D ~ sqrt(2 g kappa Tsuf)
+		let firstLate: Any = null;
+		for (let n = 10; n <= 60 && !firstLate; n++) {
 			const o = { ...base, coldCap: 45_000, law: { pr, g: 2_400, pWarm: 1 }, trace: [] as Any[] };
 			const p = planContext([...prose, ...outs(n), ...tail], o);
-			const t = o.trace.at(-1);
-			if (p) first = t; else before = t;
+			if (p) firstLate = o.trace.at(-1);
 		}
-		expect(first).not.toBeNull();
-		expect(first.T).toBe(first.A);
-		const eoq = Math.sqrt(2 * 2_400 * 11.5 * first.A);
-		expect(first.B - first.A).toBeGreaterThanOrEqual(eoq);
-		expect(before.B - before.A).toBeLessThan(eoq);
-		expect(Math.abs(first.B - first.A - eoq)).toBeLessThan(3_000); // ~50K: the folds stop at the working view (45K here), not ~30K
-		expect(first.Tsuf).toBeLessThan(0.4 * first.A); // the suffix rule would have fired long before:
-		expect(editAllowed(before.B, before.A, 1, null, pr, 2_400, 0, before.Tsuf)).toBe(true);
+		expect(firstLate).not.toBeNull();
+		expect(firstLate.T).toBe(firstLate.Tsuf);
+		expect(firstLate.Tsuf).toBeLessThan(0.4 * firstLate.A);
+		expect(firstLate.B - firstLate.A).toBeGreaterThanOrEqual(Math.sqrt(2 * 2_400 * 11.5 * firstLate.Tsuf));
+		// Folds BEFORE prose: Tsuf ~= A so warm fold waits until D ~ sqrt(2 g kappa A)
+		let firstEarly: Any = null, beforeEarly: Any = null;
+		for (let n = 20; n <= 80 && !firstEarly; n++) {
+			const o = { ...base, coldCap: 45_000, law: { pr, g: 2_400, pWarm: 1 }, trace: [] as Any[] };
+			const p = planContext([...outs(n), ...prose, ...tail], o);
+			const t = o.trace.at(-1);
+			if (p) firstEarly = t; else beforeEarly = t;
+		}
+		expect(firstEarly).not.toBeNull();
+		expect(firstEarly.T).toBe(firstEarly.Tsuf);
+		const eoq = Math.sqrt(2 * 2_400 * 11.5 * firstEarly.Tsuf);
+		expect(firstEarly.B - firstEarly.A).toBeGreaterThanOrEqual(eoq);
+		expect(beforeEarly.B - beforeEarly.A).toBeLessThan(eoq);
 	});
 
 	test("4. two consecutive turn_ends with a large D: only the first edits; the one after that may edit again", async () => {

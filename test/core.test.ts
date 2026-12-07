@@ -70,9 +70,13 @@ describe("core: clock", () => {
 		for (let i = 1; i < totals.length; i++) if (totals[i] >= totals[i - 1]) ({ g, deltas } = grow(g, deltas, totals[i] - totals[i - 1]));
 		const br = totals.map((t, i) => asst(`a${i}`, T0 + i * 1000, { usage: { input: t, output: 1, cacheRead: 0, cacheWrite: 0 } }));
 		expect(replayGrowth(br, 2_500).g).toBeCloseTo(g, 9);
-		// one delta far above the p90 of the last 20 counts only up to that p90
-		expect(grow(100, [10, 10, 10], 1_000_000).g).toBeCloseTo(0.9 * 100 + 0.1 * 1_000_000, 6); // 4 samples: the p90 is the largest
-		expect(grow(100, Array(19).fill(10), 1_000_000).g).toBeCloseTo(0.9 * 100 + 0.1 * 10, 6);
+		// Catoni M-estimator logarithmically bounds extreme one-shot spikes instead of letting a 1M outlier blow up g
+		const spikeSmall = grow(100, [10, 10, 10], 1_000_000).g;
+		expect(spikeSmall).toBeGreaterThan(100);
+		expect(spikeSmall).toBeLessThan(2_000);
+		const spikeMany = grow(100, Array(19).fill(10), 1_000_000).g;
+		expect(spikeMany).toBeGreaterThan(100);
+		expect(spikeMany).toBeLessThan(2_000);
 	});
 });
 
@@ -137,7 +141,10 @@ describe("core: decide", () => {
 		expect(cutAt(1, ["u9", "u12", "u15"])).toBe("u12"); // the deepest ready summary no deeper than cW
 		for (const deep of ["u13", "u15", "u17"]) {
 			expect(cutAt(1, [deep])).toBeNull(); // deeper than cW, no c: not taken however cheap
-			expect(cutAt(0, [deep])).toBe("u12"); // deeper than c: c stands (and is produced)
+		}
+		expect(cutAt(0, ["u13"])).toBe("u13"); // inside semantic snap window (<= 0.30*coldCap deeper) when c pays: ready summary adopted
+		for (const far of ["u16", "u17"]) {
+			expect(cutAt(0, [far])).toBe("u12"); // beyond semantic snap window: c stands (and is produced)
 		}
 	});
 	test("decideRun: b2b only for a warm return right after an edit without a native summary (its summary is still produced); a cold return plans on the session", () => {

@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cacheActivity, lastMessageMs, lastPrompt, modelKey, payloadRetention, refused, systemPrefixDrift, ttlFor, type ColdInfo } from "./cache.ts";
-import { agentDir, callLatencyQ90, curve, describe, hazardRate, lawPrices, loadStats, MIN_EXPECT, pWarm, record, recordSessionLen, recordSysKill, sample, statsPath, sysKillRate, writeJsonAtomic, GAP_EDGES, type Entry } from "./learn.ts";
+import { agentDir, burstEvictRate, cacheQuantumOf, callLatencyQ90, curve, describe, extractPriceRatio, hazardRate, lawPrices, loadStats, MIN_EXPECT, priceRatioOf, pWarm, record, recordSessionLen, recordSysKill, sample, statsMetaOf, statsPath, sysKillRate, writeJsonAtomic, GAP_EDGES, type Entry } from "./learn.ts";
 import { repairPayload } from "./guard.ts";
 import { candidateOf, decideEdits, checkEdits, clock, decideRun, inRunClock, requestBranch, want, decideTurnEnd, grow, headOf, planOpts, readyOf, rentOf, runPlanOf, scaleOf, unusedOf, valvePlanOf, SUMMARY_CUSTOM, type Artifact, type Avail, type Env, type Learned } from "./core.ts";
 import { fmtK, Stats, noticeDesc, noticeText, type NoticeAction, type NoticeData, type ZipControl } from "./notice.ts";
@@ -47,12 +47,23 @@ const ROOM_WAIT_TIMEOUT_MS = 45_000;
 const BG_TIMEOUT_MS = 120_000;
 const BG_REUSE_OVERLAP = 0.80;
 
+let lastWireSysRef: unknown = Symbol();
+let lastWireToolsRef: unknown = Symbol();
+let lastWireSysDigest = "";
+
 function wireSysHashOf(p: Any): string {
 	if (!p || typeof p !== "object") return "";
 	const sys = p.system ?? p.systemInstruction ?? p.instructions ?? null;
 	const tools = p.tools ?? null;
 	if (sys === null && tools === null) return "";
-	try { return createHash("sha1").update(JSON.stringify({ s: sys, t: tools })).digest("hex"); } catch { return ""; }
+	if (sys === lastWireSysRef && tools === lastWireToolsRef) return lastWireSysDigest;
+	try {
+		const h = createHash("sha1").update(JSON.stringify({ s: sys, t: tools })).digest("hex");
+		lastWireSysRef = sys;
+		lastWireToolsRef = tools;
+		lastWireSysDigest = h;
+		return h;
+	} catch { return ""; }
 }
 
 /** Resolves with the promise's value, or null as soon as the signal aborts (Esc: Pi cancels the prompt; the call goes on). */
@@ -389,11 +400,24 @@ export class Zip implements ZipControl {
 		const rereadOnly = this.recallMode === "reread" || (this.recallMode === "file" && !fileRecall);
 		return { model: ctx?.model, cwd: (ctx?.cwd as string) ?? process.cwd(), sys: this.sysInfo(ctx), reserve: this.reserve(ctx), recalled: this.recalled, steerIds: this.steerIds, rereadOnly, ...(fileRecall ? { fileRecall } : {}) };
 	}
-	/** Λ for the model of `ctx` (core.ts Learned): its learned entry once loaded (loadEnt), its tier, growth, finite-horizon hazard h and session facts. */
+	/** Λ for the model of `ctx` (core.ts Learned): its learned entry once loaded (loadEnt), its tier, growth, finite-horizon hazard h, observed prices, storm q0 and session facts. */
 	private lam(ctx: Any): Learned {
 		const m = ctx?.model ?? this.model;
-		const h = hazardRate(loadStats(), ctx?.mode === "tui" ? "tui" : "non-tui");
-		return { model: m, ent: this.entKey === modelKey(m) ? this.ent : undefined, tier: this.tier(m), g: this.g, justEdited: this.justEdited, ...(h > 0 ? { h } : {}) };
+		const key = modelKey(m);
+		const stats = loadStats();
+		const h = hazardRate(stats, ctx?.mode === "tui" ? "tui" : "non-tui");
+		const pr = priceRatioOf(stats, key);
+		const burst = burstEvictRate(stats, key);
+		return {
+			model: m,
+			ent: this.entKey === key ? this.ent : undefined,
+			tier: this.tier(m),
+			g: this.g,
+			justEdited: this.justEdited,
+			...(h > 0 ? { h } : {}),
+			...(pr ? { priceRatio: pr } : {}),
+			...(burst.n >= 20 && burst.q0 >= 0.10 ? { burstQ0: burst.q0 } : {}),
+		};
 	}
 
 	/** Plan options at P(warm) `pWarm`, after a pause or not, with the token scale read from the branch (core.ts planOpts). */
@@ -718,9 +742,11 @@ export class Zip implements ZipControl {
 		const branch = this.branch(ctx);
 		this.rent = rentOf(branch);
 		this.rentHead = headOf(branch);
-		this.loadEnt(modelKey(ctx.model));
+		const key = modelKey(ctx.model);
+		this.loadEnt(key);
 		await this.resolveRetention(ctx);
 		const clk = clock(branch, { model: ctx.model, ent: this.ent, tier: this.tier(ctx.model) }, Date.now(), { reqMs: this.lastReqMs, modelKey: this.lastModelKey });
+		const sys = this.effectiveSysPWarm(branch, key, clk.pWarm);
 		for (const h of recalledHandlesFromBranch(branch)) this.recalled.add(h);
 		let settleIds: string[] = [];
 		for (let i = branch.length - 1; i >= 0; i--) {
@@ -729,7 +755,7 @@ export class Zip implements ZipControl {
 			if (en.data?.policy === PRODUCT && clk.cold && Array.isArray(en.data.targets)) settleIds = en.data.targets.map((t: Any) => (typeof t === "string" ? t : t?.entryId)).filter((x: Any) => typeof x === "string");
 			break;
 		}
-		return { clk: { ...clk, pause: viaPrompt && clk.pause }, settleIds, note: null, nat: null, foreign: false, head: headOf(branch), model: modelKey(ctx.model) };
+		return { clk: { ...clk, pWarm: sys.riding ? sys.pWarm : clk.pWarm, pause: viaPrompt && clk.pause }, settleIds, note: null, nat: null, foreign: false, head: headOf(branch), model: key };
 	}
 
 	private async beginRun(ctx: Any, viaPrompt: boolean, carried: Start | null = null): Promise<void> {
@@ -1157,9 +1183,10 @@ export class Zip implements ZipControl {
 		return res;
 	}
 
-	/** Track B (M1): 5-condition cold-boundary free-ride on proven prefix-0 system/tools drift. Never forges pause. */
+	/** Track B (M1): 5-condition cold-boundary free-ride on proven prefix-0 system/tools drift. Reconstructs prevTotal from branch on restart (I4/RD); never forges pause. */
 	private effectiveSysPWarm(branch: Any[], key: string, basePWarm: number): { pWarm: number; riding: boolean } {
-		if (!key || this.prevTotal < MIN_EXPECT) return { pWarm: basePWarm, riding: false };
+		const prevTot = this.prevTotal >= MIN_EXPECT ? this.prevTotal : lastPrompt(branch).total;
+		if (!key || prevTot < MIN_EXPECT) return { pWarm: basePWarm, riding: false };
 		const drift = systemPrefixDrift(requestBranch(branch));
 		if (!drift.dirty || !drift.prefix0) return { pWarm: basePWarm, riding: false };
 		const stats = loadStats();
@@ -1760,10 +1787,27 @@ export class Zip implements ZipControl {
 			this.ledger({ type: "sys_kill", key: pend.key, killed: cr === 0, cacheRead: cr, expect: Math.round(pend.expect) });
 		}
 		const known = this.entKey === pend.key ? this.ent?.cls : undefined;
-		const alive = !pend.censored && pend.gapS >= GAP_EDGES[0] ? sample(pend.expect, cr, total, pend.edited, cw > 0 ? "explicit" : known) : null;
+		const clsNow: "explicit" | "automatic" | undefined = cw > 0 ? "explicit" : known;
+		const alive = !pend.censored && pend.gapS >= GAP_EDGES[0] ? sample(pend.expect, cr, total, pend.edited, clsNow) : null;
 		if (pend.gapS >= GAP_EDGES[0]) this.ledger({ type: "cache_sample", gapS: Math.round(pend.gapS), expect: Math.round(pend.expect), cacheRead: cr, total, edited: pend.edited, censored: pend.censored, alive });
-		if (alive !== null || !known || (cw > 0 && known !== "explicit")) { // the file is touched only when there is something to learn
-			this.ent = record(pend.key, { explicit: cw > 0, total, gapS: pend.gapS, alive });
+		// Sub-30s active-burst full-eviction observation (strictly same-model, uncensored, unedited, true cr === 0 full miss vs full hit)
+		const burstEligible = !pend.censored && !pend.edited && !pend.sysChanged && pend.key === this.prevKey && pend.gapS > 0 && pend.gapS < GAP_EDGES[0] && pend.expect >= MIN_EXPECT && total >= pend.expect;
+		const burstAlive = burstEligible
+			? (cr === 0 ? false : sample(pend.expect, cr, total, false, clsNow) === true ? true : undefined)
+			: undefined;
+		// Observed usage.cost price ratio (only written on cold-start or >= 2% drift so WAL stays lean)
+		const rawPr = extractPriceRatio(u);
+		const curStats = rawPr || (!pend.edited && !pend.sysChanged && pend.expect >= MIN_EXPECT && cr > 0) ? loadStats() : undefined;
+		const prevPr = rawPr && curStats ? priceRatioOf(curStats, pend.key) : undefined;
+		const priceRatio = rawPr && (!prevPr || prevPr.n < 4 || Math.abs(rawPr[0] - prevPr.r) / Math.max(prevPr.r, 1e-6) > 0.02 || Math.abs(rawPr[1] - prevPr.w) / Math.max(prevPr.w, 1e-6) > 0.02) ? rawPr : undefined;
+		// Unified KV-cache block quantum & relative tail-offset sample (clean warm hit, sampled until locked or every 8th request)
+		const prevQ = curStats ? statsMetaOf(curStats).quantum[pend.key] : undefined;
+		const qLocked = !!(prevQ && (prevQ.q > 1 || prevQ.tailOff > 0) && prevQ.crs.length >= 16);
+		const quantumSample: [number, number] | undefined = !pend.edited && !pend.sysChanged && pend.expect >= MIN_EXPECT && cr >= 0.8 * pend.expect && (!qLocked || this.sessionReqs % 8 === 0)
+			? [cr, pend.expect]
+			: undefined;
+		if (alive !== null || !known || (cw > 0 && known !== "explicit") || priceRatio !== undefined || burstAlive !== undefined || quantumSample !== undefined) { // the file is touched only when there is something to learn
+			this.ent = record(pend.key, { explicit: cw > 0, total, gapS: pend.gapS, alive, ...(priceRatio ? { priceRatio } : {}), ...(burstAlive !== undefined ? { burstAlive } : {}), ...(quantumSample ? { quantumSample } : {}) });
 			this.entKey = pend.key;
 		}
 		if (!pend.edited && this.prevKey === pend.key && this.prevTotal > 0 && total >= this.prevTotal) ({ g: this.g, deltas: this.deltas } = grow(this.g, this.deltas, total - this.prevTotal));
@@ -1856,10 +1900,12 @@ export class Zip implements ZipControl {
 	}
 	status(ctx?: Any): string {
 		const state = this.off ? "off" : this.conflict ? `paused ("${this.conflict}" also manages context; only the request guard is on)` : "on";
-		const key = modelKey(this.model), ttl = ttlFor(this.model, [], this.tier()), ent = loadStats().models[key];
-		const pr = lawPrices(ent?.cls, ttl >= 3_600_000);
-		const cache = !key ? "" : `\ncache ${key}: ${pr.src === "class" ? `${pr.cls} (from usage)` : "class unknown until the first response (explicit ratios meanwhile)"}` +
-			`, read ${+pr.r.toFixed(4)} / write ${+pr.w.toFixed(4)} / output ${+pr.out.toFixed(4)} x input (class ratios)` +
+		const key = modelKey(this.model), ttl = ttlFor(this.model, [], this.tier()), st = loadStats(), ent = st.models[key];
+		const pr = lawPrices(ent?.cls, ttl >= 3_600_000, priceRatioOf(st, key));
+		const q = cacheQuantumOf(st, key);
+		const qNote = q.q > 1 ? `, quantum ${q.q} tok` : q.tailOff > 0 ? `, tail offset ${q.tailOff} tok` : "";
+		const cache = !key ? "" : `\ncache ${key}: ${pr.src !== "default" ? `${pr.cls} (from usage)` : "class unknown until the first response (explicit ratios meanwhile)"}` +
+			`, read ${+pr.r.toFixed(4)} / write ${+pr.w.toFixed(4)} / output ${+pr.out.toFixed(4)} x input (${pr.src === "learned" ? "observed" : "class ratios"})${qNote}` +
 			`, ${describe(ent, ttl / 1000)}, growth ${(this.g / 1000).toFixed(1)}K/request`;
 		return `${PRODUCT}: ${state}, cache TTL ${Math.round(ttl / 1000)} s, ${this.quiet ? "notices off, " : ""}${this.sessionTotals(ctx)}${cache}`;
 	}

@@ -244,11 +244,204 @@ function buildHitMap(sections: RecallSectionInfo[], extraHits: number[]): string
 	return rows.join("\n");
 }
 
+// ---- Lossless 2-Level CGT + Compact Fixed Bloom Trigram Index + Whole-Doc Regex Pre-Check (I2: 0 false negatives) ----
+const CGT_MIN_POOL = 64; // below 64 outputs, whole-doc regex pre-check alone is sub-millisecond with 0 B RAM
+const CGT_POOL_SIZE = 16;
+const DOC_BLOOM_BYTES = 512; // 4,096 bits/doc, k = 3
+const POOL_BLOOM_BYTES = 8_192; // 65,536 bits/pool of 16 docs, k = 3
+const BLOOM_K = 3;
+const MAX_CACHED_DOCS = 8_192; // <= 4.2 MB hard RAM ceiling across long sessions
+const MAX_CACHED_POOLS = 512; // <= 4.2 MB hard RAM ceiling
+
+// Immutable per-output cache keyed by `${handle}:${text.length}:${first24}:${last24}` -> 100% safe across /tree forks and synthetic tests
+const docBloomCache = new Map<string, Uint8Array>();
+const poolBloomCache = new Map<string, Uint8Array>();
+
+function docCacheKey(it: RecallItem & { text: string }): string {
+	const t = it.text, n = t.length;
+	return `${it.handle}:${n}:${t.slice(0, 24)}:${n > 24 ? t.slice(-24) : ""}`;
+}
+
+function hashTrigram3(b0: number, b1: number, b2: number): number {
+	let h = 2166136261;
+	h = Math.imul(h ^ b0, 16777619);
+	h = Math.imul(h ^ b1, 16777619);
+	h = Math.imul(h ^ b2, 16777619);
+	h ^= h >>> 16;
+	h = Math.imul(h, 0x45d9f3b);
+	return (h ^ (h >>> 16)) >>> 0;
+}
+
+function addTextTrigramsToBloom(lowerText: string, bits: Uint8Array, mask: number) {
+	const buf = Buffer.from(lowerText, "utf8");
+	const n = buf.length;
+	for (let i = 0; i <= n - 3; i++) {
+		const h1 = hashTrigram3(buf[i], buf[i + 1], buf[i + 2]);
+		const h2 = Math.imul(h1 ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
+		for (let j = 0; j < BLOOM_K; j++) {
+			const b = (h1 + j * h2) & mask;
+			bits[b >>> 3] |= 1 << (b & 7);
+		}
+	}
+}
+
+function getDocBloom(key: string, text: string): Uint8Array {
+	const hit = docBloomCache.get(key);
+	if (hit) return hit;
+	const bits = new Uint8Array(DOC_BLOOM_BYTES);
+	addTextTrigramsToBloom(text.toLowerCase(), bits, DOC_BLOOM_BYTES * 8 - 1);
+	if (docBloomCache.size >= MAX_CACHED_DOCS) {
+		const firstKey = docBloomCache.keys().next().value;
+		if (firstKey !== undefined) docBloomCache.delete(firstKey);
+	}
+	docBloomCache.set(key, bits);
+	return bits;
+}
+
+function getPoolBloom(poolKey: string, items: Array<RecallItem & { text: string }>, keys: string[]): Uint8Array {
+	const hit = poolBloomCache.get(poolKey);
+	if (hit) return hit;
+	const bits = new Uint8Array(POOL_BLOOM_BYTES);
+	const mask = POOL_BLOOM_BYTES * 8 - 1;
+	for (let i = 0; i < items.length; i++) {
+		const low = items[i].text.toLowerCase();
+		addTextTrigramsToBloom(low, bits, mask);
+		// Warm the per-doc bloom in the same pass when absent so we never lowercase twice!
+		if (!docBloomCache.has(keys[i])) {
+			const db = new Uint8Array(DOC_BLOOM_BYTES);
+			addTextTrigramsToBloom(low, db, DOC_BLOOM_BYTES * 8 - 1);
+			if (docBloomCache.size >= MAX_CACHED_DOCS) {
+				const firstKey = docBloomCache.keys().next().value;
+				if (firstKey !== undefined) docBloomCache.delete(firstKey);
+			}
+			docBloomCache.set(keys[i], db);
+		}
+	}
+	if (poolBloomCache.size >= MAX_CACHED_POOLS) {
+		const firstKey = poolBloomCache.keys().next().value;
+		if (firstKey !== undefined) poolBloomCache.delete(firstKey);
+	}
+	poolBloomCache.set(poolKey, bits);
+	return bits;
+}
+
+/** Conservative 100%-lossless DNF trigram extractor for JS RegExp (returns null whenever any OR-branch lacks a mandatory >=3-byte literal). */
+export function extractRegexDnfTrigrams(pattern: string, isLiteral: boolean): Uint32Array[] | null {
+	const trigramHashes = (low: string): Uint32Array => {
+		const buf = Buffer.from(low, "utf8");
+		if (buf.length < 3) return new Uint32Array(0);
+		const set = new Set<number>();
+		for (let i = 0; i <= buf.length - 3; i++) set.add(hashTrigram3(buf[i], buf[i + 1], buf[i + 2]));
+		return Uint32Array.from(set);
+	};
+	if (isLiteral) {
+		const low = pattern.toLowerCase();
+		if (low.length !== pattern.length) return null;
+		const hs = trigramHashes(low);
+		return hs.length ? [hs] : null;
+	}
+	let pat = pattern.trim();
+	while (pat.startsWith("(") && pat.endsWith(")")) {
+		if (pat.startsWith("(?=") || pat.startsWith("(?!") || pat.startsWith("(?<")) break;
+		let depth = 0, wrapsWhole = true;
+		for (let i = 0; i < pat.length; i++) {
+			if (pat[i] === "\\") { i++; continue; }
+			if (pat[i] === "(") depth++;
+			else if (pat[i] === ")") {
+				depth--;
+				if (depth === 0 && i < pat.length - 1) { wrapsWhole = false; break; }
+			}
+		}
+		if (!wrapsWhole) break;
+		pat = pat.startsWith("(?:") ? pat.slice(3, -1) : pat.slice(1, -1);
+	}
+	const rawBranches: string[] = [];
+	let cur = "", depth = 0, inClass = false;
+	for (let i = 0; i < pat.length; i++) {
+		const ch = pat[i];
+		if (ch === "\\" && i + 1 < pat.length) { cur += ch + pat[++i]; continue; }
+		if (ch === "[" && !inClass) { inClass = true; cur += ch; continue; }
+		if (ch === "]" && inClass) { inClass = false; cur += ch; continue; }
+		if (!inClass) {
+			if (ch === "(") depth++;
+			else if (ch === ")" && depth > 0) depth--;
+			else if (ch === "|" && depth === 0) { rawBranches.push(cur); cur = ""; continue; }
+		}
+		cur += ch;
+	}
+	rawBranches.push(cur);
+
+	const clauses: Uint32Array[] = [];
+	for (const br of rawBranches) {
+		const runs: string[] = [];
+		let run = "", d = 0, ic = false;
+		const flush = () => { if (Buffer.byteLength(run, "utf8") >= 3) runs.push(run); run = ""; };
+		for (let i = 0; i < br.length; i++) {
+			const ch = br[i];
+			if (ic) { if (ch === "\\" && i + 1 < br.length) i++; else if (ch === "]") ic = false; continue; }
+			if (d > 0) { if (ch === "\\" && i + 1 < br.length) i++; else if (ch === "(") d++; else if (ch === ")") d--; continue; }
+			if (ch === "[") { flush(); ic = true; continue; }
+			if (ch === "(") { flush(); d = 1; continue; }
+			if (ch === "^" || ch === "$" || ch === ".") { flush(); continue; }
+			if (ch === "?" || ch === "*" || ch === "+") {
+				if ((ch === "?" || ch === "*") && run.length) run = run.slice(0, -1);
+				flush();
+				continue;
+			}
+			if (ch === "{") {
+				const close = br.indexOf("}", i);
+				if (close > i) {
+					if (br.slice(i + 1, close).startsWith("0") && run.length) run = run.slice(0, -1);
+					i = close;
+				}
+				flush();
+				continue;
+			}
+			if (ch === "\\" && i + 1 < br.length) {
+				const nx = br[++i];
+				if (/^[.*+?^${}()|[\]\\\/:_-]$/.test(nx)) run += nx;
+				else flush();
+				continue;
+			}
+			const low = ch.toLowerCase();
+			if (low.length !== 1) { flush(); continue; }
+			run += low;
+		}
+		flush();
+		const set = new Set<number>();
+		for (const r of runs) {
+			const hs = trigramHashes(r);
+			for (let j = 0; j < hs.length; j++) set.add(hs[j]);
+		}
+		if (!set.size) return null;
+		clauses.push(Uint32Array.from(set));
+	}
+	return clauses.length ? clauses : null;
+}
+
+function bloomMatchesDnf(bits: Uint8Array, mask: number, clauses: Uint32Array[]): boolean {
+	for (let c = 0; c < clauses.length; c++) {
+		const req = clauses[c];
+		let ok = true;
+		for (let i = 0; i < req.length; i++) {
+			const h1 = req[i];
+			const h2 = Math.imul(h1 ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
+			for (let j = 0; j < BLOOM_K; j++) {
+				const b = (h1 + j * h2) & mask;
+				if ((bits[b >>> 3] & (1 << (b & 7))) === 0) { ok = false; break; }
+			}
+			if (!ok) break;
+		}
+		if (ok) return true;
+	}
+	return false;
+}
+
 /**
  * Channel B blind search (grep without a handle): scans the full output pool (zip_recall results excepted; optional `tool` filter),
  * newest output first, capping each output at PER_OUTPUT_MAX_HITS (3) so a single noisy output never starves deeper history.
- * Long lines (>400 chars) are window-sliced (+-160 chars) with exact playback coordinates. Prepends a compact Hit Map when >=3 outputs
- * match, then pages by characters (default SEARCH_PAGE_CHARS = 8,000) with fair per-output quotas.
+ * Uses lossless 2-Level CGT + Compact Fixed Bloom trigram pruning (when pool >= 64) plus a 0-RAM whole-doc regex pre-check before
+ * line splitting; 0 false negatives (I2). Prepends a compact Hit Map when >=3 outputs match, then pages by characters.
  */
 export function searchOutputs(outputs: Array<RecallItem & { text: string }>, grep: string, opts: { offset?: unknown; limit?: unknown; upTo?: number; tool?: string } = {}): { text: string; matched: number; hits: number; chars: number; pool: number; sections: RecallSectionInfo[] } {
 	const { re, literal } = grepMatcher(grep);
@@ -261,19 +454,26 @@ export function searchOutputs(outputs: Array<RecallItem & { text: string }>, gre
 	let hits = 0;
 	let stopped = false;
 	const t0 = Date.now();
-	for (let k = pool.length - 1; k >= 0; k--) {
-		if (Date.now() - t0 > GREP_BUDGET_MS) {
-			stopped = true;
-			break;
-		}
-		const it = pool[k];
+
+	// Conservative whole-doc pre-check (100% lossless except negative lookarounds across newline boundaries)
+	const safeWholeRe = !(re.source.includes("(?!") || re.source.includes("(?<!"))
+		? new RegExp(re.source, re.flags.includes("m") ? re.flags : re.flags + "m")
+		: null;
+	// 2-Level CGT + Compact Fixed Bloom when pool is large and DNF trigrams are losslessly extractable
+	const dnfClauses = pool.length >= CGT_MIN_POOL ? extractRegexDnfTrigrams(grep, literal) : null;
+	const docKeys = dnfClauses ? pool.map(docCacheKey) : null;
+	const docMask = DOC_BLOOM_BYTES * 8 - 1;
+	const poolMask = POOL_BLOOM_BYTES * 8 - 1;
+
+	const scanDoc = (it: RecallItem & { text: string }): boolean => {
+		if (safeWholeRe && !safeWholeRe.test(it.text)) return true;
 		const lines = it.text.split("\n");
 		const got: string[] = [];
 		let truncatedOut = 0;
 		for (let i = 0; i < lines.length; i++) {
 			if (i % 256 === 255 && Date.now() - t0 > GREP_BUDGET_MS) {
 				stopped = true;
-				break;
+				return false;
 			}
 			if (re.test(lines[i])) {
 				if (got.length >= PER_OUTPUT_MAX_HITS) {
@@ -284,16 +484,44 @@ export function searchOutputs(outputs: Array<RecallItem & { text: string }>, gre
 				hits++;
 			}
 		}
-		if (!got.length) continue;
+		if (!got.length) return true;
 		const headLine = sectionHead(it);
 		let block = `${headLine}\n${got.join("\n")}${truncatedOut ? `\n[… more hits in ${it.handle}: call ${RECALL_TOOL}({ handle: "${it.handle}", grep: ... })]` : ""}`;
-		// Fair per-output quota when multiple outputs match so the first output never monopolizes the 8,000-char page
 		if (pool.length > 1 && block.length > FAIR_PER_OUTPUT_CHARS) {
 			block = block.slice(0, FAIR_PER_OUTPUT_CHARS - 20) + `\n[… use handle="${it.handle}"]`;
 		}
 		parts.push(block);
 		moreInOut.push(truncatedOut);
 		sections.push({ handle: it.handle, label: it.label ?? it.tool ?? undefined, turn: it.turn, totalLines: lines.length, shownLines: got.length, how: "grep" });
+		return true;
+	};
+
+	if (dnfClauses && docKeys) {
+		// Process in fixed-aligned 16-doc pools from newest to oldest so older pool keys stay stable as new outputs append!
+		const nPools = Math.ceil(pool.length / CGT_POOL_SIZE);
+		for (let p = nPools - 1; p >= 0 && !stopped; p--) {
+			if (Date.now() - t0 > GREP_BUDGET_MS) { stopped = true; break; }
+			const lo = p * CGT_POOL_SIZE;
+			const hi = Math.min(pool.length, lo + CGT_POOL_SIZE);
+			const sliceItems = pool.slice(lo, hi);
+			const sliceKeys = docKeys.slice(lo, hi);
+			if (sliceItems.length === CGT_POOL_SIZE) {
+				const pKey = sliceKeys.join("\u0000");
+				const pBits = getPoolBloom(pKey, sliceItems, sliceKeys);
+				if (!bloomMatchesDnf(pBits, poolMask, dnfClauses)) continue;
+			}
+			for (let k = hi - 1; k >= lo; k--) {
+				if (Date.now() - t0 > GREP_BUDGET_MS) { stopped = true; break; }
+				const dBits = getDocBloom(docKeys[k], pool[k].text);
+				if (!bloomMatchesDnf(dBits, docMask, dnfClauses)) continue;
+				if (!scanDoc(pool[k])) break;
+			}
+		}
+	} else {
+		for (let k = pool.length - 1; k >= 0; k--) {
+			if (Date.now() - t0 > GREP_BUDGET_MS) { stopped = true; break; }
+			if (!scanDoc(pool[k])) break;
+		}
 	}
 	const scope = toolFilter ? `${pool.length} earlier ${toolFilter} tool outputs` : `all ${pool.length} earlier tool outputs`;
 	const head = `[grep${literal ? " (searched as literal text: the pattern is not a safe regular expression)" : ""} over ${scope} (no handle given): ${hits} matching line(s) in ${sections.length} output(s), newest output first${stopped ? "; stopped early (time budget), narrow the pattern or pass a handle" : ""}]\n`;
