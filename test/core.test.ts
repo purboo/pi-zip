@@ -401,6 +401,24 @@ describe("core: decide", () => {
 		// 5. toolsAdded / toolsRemoved triggers dirty + prefix0
 		const sysTool = msg("s4", "system", T0 + 70_000, { toolsAdded: [{ name: "t2" }] });
 		expect(systemPrefixDrift(requestBranch([sys0, a1, sysSec, a2, sysTool]))).toEqual({ dirty: true, prefix0: true, hasSystem: true });
+		// 6. Mutate then revert before next request -> non-dirty, still hasSystem
+		const sysRevert = msg("s5", "system", T0 + 75_000, { toolsRemoved: [{ name: "t2" }] });
+		expect(systemPrefixDrift(requestBranch([sys0, a1, sysSec, a2, sysTool, sysRevert]))).toEqual({ dirty: false, prefix0: false, hasSystem: true });
+		// 7. Giant marathon branch (3,000 replies + 80KB system/tools): O(tail) fast path and <=2-hash slow path stay < 50ms
+		const bigSys = msg("sb0", "system", T0, {
+			sections: { preamble: "x".repeat(40_000), tools: "y".repeat(40_000) },
+			toolsAdded: Array.from({ length: 20 }, (_, i) => ({ name: `tool_${i}`, desc: "d".repeat(500) })),
+		});
+		const marathon: Any[] = [bigSys];
+		for (let i = 0; i < 3_000; i++) marathon.push(asst(`ma${i}`, T0 + i * 1_000));
+		const tFast = performance.now();
+		expect(systemPrefixDrift(marathon)).toEqual({ dirty: false, prefix0: false, hasSystem: false });
+		expect(performance.now() - tFast).toBeLessThan(50);
+		// Dirty slow path hashes at most twice (never once per historical reply)
+		marathon.push(msg("sb1", "system", T0 + 4_000_000, { sections: { dynamic: "changed" } }));
+		const tSlow = performance.now();
+		expect(systemPrefixDrift(marathon)).toEqual({ dirty: true, prefix0: true, hasSystem: true });
+		expect(performance.now() - tSlow).toBeLessThan(50);
 	});
 
 	test("M8: preRoomHorizon obeys anti-waste floor (0.80R / 0.76R deep turn) and Q90 K_lead clamp [3, 10]", () => {

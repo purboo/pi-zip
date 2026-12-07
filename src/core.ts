@@ -87,7 +87,18 @@ export const clock = (branch: Any[], lam: Pick<Learned, "model" | "ent" | "tier"
 export function requestBranch(branch: Any[]): Any[] {
 	let n = branch.length;
 	while (n > 0 && !(branch[n - 1]?.type === "message" && branch[n - 1].message?.role === "assistant")) n--;
-	return branch.filter((e, i) => i < n || e?.type !== "message" || e.message?.role === "system");
+	let drop = false;
+	for (let i = n; i < branch.length; i++) {
+		const e = branch[i];
+		if (e?.type === "message" && e.message?.role !== "system") { drop = true; break; }
+	}
+	if (!drop) return branch;
+	const out = branch.slice(0, n);
+	for (let i = n; i < branch.length; i++) {
+		const e = branch[i];
+		if (e?.type !== "message" || e.message?.role === "system") out.push(e);
+	}
+	return out;
 }
 /** P(warm) inside a run: trailing tool/user messages touch nothing; usage entries can refresh the cache. Never a pause. */
 export const inRunClock = (branch: Any[], lam: Pick<Learned, "model" | "ent" | "tier">, nowMs: number, last: { reqMs: number; modelKey: string }): ColdInfo =>

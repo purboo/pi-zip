@@ -119,41 +119,55 @@ function hashPrefix0(sections: Map<string, string>, tools: Map<string, Any>): st
 }
 
 /** Detect non-idempotent prefix-0 system/tools mutations (sections, toolsAdded, toolsRemoved) appended after the newest ran assistant response.
- *  Pure content-only inline system messages set `hasSystem: true` (censored by Track A) but NEVER `prefix0: true` (Track B stays off). */
+ *  Pure content-only inline system messages set `hasSystem: true` (censored by Track A) but NEVER `prefix0: true` (Track B stays off).
+ *  O(tail) reverse fast-path when no prefix-0 system message follows the newest response; slow-path hashes at most twice (never once per reply). */
 export function systemPrefixDrift(branch: Any[]): { dirty: boolean; prefix0: boolean; hasSystem: boolean } {
-	const sections = new Map<string, string>();
-	const tools = new Map<string, Any>();
-	let hashAtResp: string | null = null;
-	let sawResp = false;
+	let lastRespIdx = -1;
 	let hasSystem = false;
 	let sawPrefix0Field = false;
-	for (const en of branch) {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const en = branch[i];
 		if (en?.type !== "message" || !en.message) continue;
 		const m = en.message;
+		if (ran(m)) {
+			lastRespIdx = i;
+			break;
+		}
 		if (m.role === "system") {
-			if (m.sections && typeof m.sections === "object") {
-				for (const [k, v] of Object.entries(m.sections)) {
-					if (v === null) sections.delete(k);
-					else sections.set(k, String(v));
-				}
+			hasSystem = true;
+			if (
+				(m.sections && Object.keys(m.sections).length > 0) ||
+				(Array.isArray(m.toolsAdded) && m.toolsAdded.length > 0) ||
+				(Array.isArray(m.toolsRemoved) && m.toolsRemoved.length > 0)
+			) {
+				sawPrefix0Field = true;
 			}
-			for (const t of m.toolsRemoved ?? []) if (t?.name) tools.delete(String(t.name));
-			for (const t of m.toolsAdded ?? []) if (t?.name) tools.set(String(t.name), t);
-			if (sawResp) {
-				hasSystem = true;
-				if ((m.sections && Object.keys(m.sections).length > 0) || (Array.isArray(m.toolsAdded) && m.toolsAdded.length > 0) || (Array.isArray(m.toolsRemoved) && m.toolsRemoved.length > 0)) {
-					sawPrefix0Field = true;
-				}
-			}
-		} else if (ran(m)) {
-			sawResp = true;
-			hashAtResp = hashPrefix0(sections, tools);
-			hasSystem = false;
-			sawPrefix0Field = false;
 		}
 	}
-	if (!sawResp || !hasSystem) return { dirty: false, prefix0: false, hasSystem: false };
+	if (lastRespIdx < 0 || !hasSystem) return { dirty: false, prefix0: false, hasSystem: false };
 	if (!sawPrefix0Field) return { dirty: false, prefix0: false, hasSystem: true };
+
+	const sections = new Map<string, string>();
+	const tools = new Map<string, Any>();
+	const applySystem = (m: Any) => {
+		if (m.sections && typeof m.sections === "object") {
+			for (const [k, v] of Object.entries(m.sections)) {
+				if (v === null) sections.delete(k);
+				else sections.set(k, String(v));
+			}
+		}
+		for (const t of m.toolsRemoved ?? []) if (t?.name) tools.delete(String(t.name));
+		for (const t of m.toolsAdded ?? []) if (t?.name) tools.set(String(t.name), t);
+	};
+	for (let i = 0; i < lastRespIdx; i++) {
+		const en = branch[i];
+		if (en?.type === "message" && en.message?.role === "system") applySystem(en.message);
+	}
+	const hashAtResp = hashPrefix0(sections, tools);
+	for (let i = lastRespIdx + 1; i < branch.length; i++) {
+		const en = branch[i];
+		if (en?.type === "message" && en.message?.role === "system") applySystem(en.message);
+	}
 	const changed = hashPrefix0(sections, tools) !== hashAtResp;
 	return { dirty: changed, prefix0: changed, hasSystem: true };
 }

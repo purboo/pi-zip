@@ -1207,6 +1207,8 @@ export class Zip implements ZipControl {
 						const r = runPlanOf({ p: d.p, cal: d.cal, cold: true, native: null, nat: null, folds: d.p.folds, settleIds: [], ms: performance.now() - t0, now });
 						if (r.drop) this.ledger(r.drop);
 						if (r.folds.length > 0) {
+							this.cold = true;
+							this.coldWhy = "cache cold · system changed";
 							this.runEdits = true;
 							this.runPlan = r.plan;
 							this.ledger({ type: "sys_cold_ride", where: "mid_run", folds: r.folds.length, pWarm: Math.round(sys.pWarm * 1000) / 1000, ctxBefore: Math.round(r.plan.ctxBefore), ctxAfter: Math.round(r.plan.ctxAfter) });
@@ -1269,7 +1271,13 @@ export class Zip implements ZipControl {
 		const branch = this.branch(ctx), key = modelKey(ctx?.model ?? this.model);
 		const sys = !nat ? this.effectiveSysPWarm(branch, key, this.pWarm) : { pWarm: this.pWarm, riding: false };
 		const pEff = sys.pWarm, coldEff = this.cold || pEff < 0.5;
-		if (sys.riding) this.ledger({ type: "sys_cold_ride", where: "run", pBefore: Math.round(this.pWarm * 1000) / 1000, pEff: Math.round(pEff * 1000) / 1000 });
+		if (sys.riding) {
+			const pBefore = this.pWarm;
+			if (coldEff && !this.cold) this.coldWhy = "cache cold · system changed";
+			if (coldEff) this.cold = true;
+			if (pEff < this.pWarm) this.pWarm = pEff;
+			this.ledger({ type: "sys_cold_ride", where: "run", pBefore: Math.round(pBefore * 1000) / 1000, pEff: Math.round(pEff * 1000) / 1000 });
+		}
 		const d = decideRun({
 			cold: coldEff, justEdited: this.justEdited, nat, foreign, now, ready: this.ready(branch),
 			opts: (entries, cutAt, foldsOnly, ready) => this.opts(ctx, false, entries, pEff, this.pause, cutAt, foldsOnly, ready),
@@ -1291,11 +1299,11 @@ export class Zip implements ZipControl {
 		const native = nat?.cut ?? null;
 		if (!p && !native) return rentNext; // the law does not fire (below the working view, or a rewrite that does not pay back)
 		this.runEdits = true;
-		const trigger = this.cold ? "cold" : "valve";
+		const trigger = coldEff ? "cold" : "valve";
 
 		const foldMs = performance.now() - t0, settleIds = this.settleIds;
 		// a plan that cannot be persisted must never be sent: the request view would differ from what turn_end can write (I1)
-		const r = runPlanOf({ p, cal, cold: this.cold, native, nat, folds: p?.folds ?? [], settleIds, ms: foldMs, now });
+		const r = runPlanOf({ p, cal, cold: coldEff, native, nat, folds: p?.folds ?? [], settleIds, ms: foldMs, now });
 		if (r.drop) this.ledger(r.drop);
 		const { folds } = r;
 		this.runPlan = r.plan;

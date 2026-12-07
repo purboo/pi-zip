@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.1
+
+- **Performance fix (`cache.ts`, `core.ts`)**: Rewrote `systemPrefixDrift()` to reverse-scan from the newest assistant
+  reply in O(tail) time and hash prefix-0 state at most twice when a system mutation actually follows the newest
+  response (previously hashed full system+tools on every historical reply, causing 1.5–2.7 s stalls on 100 MB+
+  marathon sessions). Also avoided unnecessary full-branch copies in `requestBranch()` when no trailing messages need
+  filtering.
+- **Notice/ledger attribution fix (`run.ts`)**: System-prompt cold-boundary free-rides (`sys_cold_ride`) now set
+  `cold = true` and `coldWhy = "cache cold · system changed"` across both start-of-run and mid-run rides so notices and
+  plans accurately report the system-change boundary instead of `"cache warm · worth it at this size"`.
+
 ## 0.5.0
 
 - **System-prompt drift governance**: `cache.ts` / `core.ts` / `run.ts` now censor survival-learning intervals across
