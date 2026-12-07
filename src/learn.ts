@@ -15,14 +15,17 @@ export interface Prices { r: number; w: number; input: number; out: number; cls:
 export const CLASS_RATIOS: Record<CacheClass, { r: number; w: number }> = { explicit: { r: 0.1, w: 1.25 }, automatic: { r: 0.2, w: 1 } };
 
 /** The law's price ratios (homogeneous in input price = 1). When real non-zero usage.cost ratios have been observed for a known model
- *  class (`ratio`), uses the exact observed ratios (`src: "learned"`); otherwise falls back to CLASS_RATIOS (`src: "class" | "default"`). */
+ *  class (`ratio`), uses the exact observed ratios (`src: "learned"`, substituting class defaults for any unobserved `w === 0` or `out === 0`
+ *  sentinel so explicit-cache warm turns without `cacheWrite` never poison `w`); otherwise falls back to CLASS_RATIOS (`src: "class" | "default"`). */
 export function lawPrices(cls: CacheClass | undefined, longTier: boolean, ratio: PriceRatioStat | undefined = undefined): Prices {
 	const k: CacheClass = cls ?? "explicit";
 	const d = CLASS_RATIOS[k];
 	const w = k === "explicit" && longTier ? 2 : d.w;
-	if (cls && ratio && ratio.n >= 1 && ratio.r > 0 && ratio.r < 0.99 && ratio.w >= 1 && ratio.out > 0) {
-		const rw = k === "explicit" && longTier ? Math.max(2, ratio.w) : k === "automatic" ? 1 : ratio.w;
-		if (rw > ratio.r) return { r: ratio.r, w: rw, input: 1, out: ratio.out, cls: k, src: "learned" };
+	if (cls && ratio && ratio.n >= 1 && ratio.r > 0 && ratio.r < 0.99) {
+		const obsW = ratio.w >= 1 ? ratio.w : d.w;
+		const rw = k === "explicit" && longTier ? Math.max(2, obsW) : k === "automatic" ? 1 : obsW;
+		const ro = ratio.out > 0 ? ratio.out : 4 * rw;
+		if (rw > ratio.r) return { r: ratio.r, w: rw, input: 1, out: ro, cls: k, src: "learned" };
 	}
 	return { r: d.r, w, input: 1, out: 4 * d.w, cls: k, src: cls ? "class" : "default" };
 }
@@ -147,7 +150,7 @@ function parseMeta(raw: Any): StatsMeta {
 	}
 	if (raw.priceRatio && typeof raw.priceRatio === "object") {
 		for (const [k, v] of Object.entries<Any>(raw.priceRatio)) {
-			if (v && fin(v.r) && v.r > 0 && fin(v.w) && v.w >= 1 && fin(v.out) && v.out > 0 && fin(v.n) && fin(v.lastTs)) {
+			if (v && fin(v.r) && v.r > 0 && fin(v.w) && v.w >= 0 && fin(v.out) && v.out >= 0 && fin(v.n) && fin(v.lastTs)) {
 				m.priceRatio[k] = { r: v.r, w: v.w, out: v.out, n: v.n, lastTs: v.lastTs };
 			}
 		}
@@ -184,8 +187,9 @@ const binomCoeff = (n: number, k: number): number => {
 export function detectQuantum(crs: readonly number[], diffs: readonly number[]): { q: number; tailOff: number } {
 	let q = 1;
 	const m = crs.length;
-	if (m >= 6) {
+	if (m >= 8) {
 		for (const cand of QUANTUM_CANDS) {
+			if (m < 12 && cand > 256) continue; // avoid small-sample power-of-2 multiple overshoot (e.g. 512 on n=7)
 			const resCounts = new Map<number, number>();
 			for (let i = 0; i < m; i++) {
 				const r = crs[i] % cand;
@@ -193,7 +197,7 @@ export function detectQuantum(crs: readonly number[], diffs: readonly number[]):
 			}
 			let bestCnt = 0;
 			for (const c of resCounts.values()) if (c > bestCnt) bestCnt = c;
-			if (bestCnt >= 5 && bestCnt / m >= 0.75) {
+			if (bestCnt >= 6 && bestCnt / m >= 0.75) {
 				const pNull = binomCoeff(m, bestCnt) * Math.pow(1 / cand, bestCnt - 1);
 				if (pNull <= 1e-6) { q = cand; break; }
 			}
@@ -293,17 +297,19 @@ function applyEvent(f: StatsFile, meta: StatsMeta, ev: WalEvent): boolean {
 		meta.sysKill[key] = { hit: +hit.toFixed(3), total: +total.toFixed(3), lastTs: Math.max(prev?.lastTs ?? 0, ev.ts) };
 		dirty = true;
 	}
-	if (Array.isArray(ev.pr) && fin(ev.pr[0]) && ev.pr[0] > 0 && ev.pr[0] < 0.99 && fin(ev.pr[1]) && ev.pr[1] >= 1 && fin(ev.pr[2]) && ev.pr[2] > 0) {
+	if (Array.isArray(ev.pr) && fin(ev.pr[0]) && ev.pr[0] > 0 && ev.pr[0] < 0.99 && fin(ev.pr[1]) && ev.pr[1] >= 0 && fin(ev.pr[2]) && ev.pr[2] >= 0) {
 		const [r, w, out] = ev.pr;
 		const prev = meta.priceRatio[key];
 		if (!prev) {
-			meta.priceRatio[key] = { r: +r.toFixed(5), w: +w.toFixed(4), out: +out.toFixed(4), n: 1, lastTs: ev.ts };
+			meta.priceRatio[key] = { r: +r.toFixed(5), w: w >= 1 ? +w.toFixed(4) : 0, out: out > 0 ? +out.toFixed(4) : 0, n: 1, lastTs: ev.ts };
 		} else {
 			const a = 0.2;
+			const nextW = w >= 1 ? (prev.w >= 1 ? (1 - a) * prev.w + a * w : w) : prev.w;
+			const nextOut = out > 0 ? (prev.out > 0 ? (1 - a) * prev.out + a * out : out) : prev.out;
 			meta.priceRatio[key] = {
 				r: +((1 - a) * prev.r + a * r).toFixed(5),
-				w: +((1 - a) * prev.w + a * w).toFixed(4),
-				out: +((1 - a) * prev.out + a * out).toFixed(4),
+				w: +nextW.toFixed(4),
+				out: +nextOut.toFixed(4),
 				n: prev.n + 1,
 				lastTs: Math.max(prev.lastTs, ev.ts),
 			};
@@ -648,7 +654,7 @@ export function record(
 	const hasCall = !!(u.call && fin(u.call.ms) && u.call.ms > 0 && fin(u.call.tokens) && u.call.tokens > 0);
 	const hasSysKill = typeof u.sysKill === "boolean";
 	const hasSess = !!(u.sessionLen && fin(u.sessionLen.reqs) && u.sessionLen.reqs >= 1);
-	const hasPr = !!(u.priceRatio && fin(u.priceRatio[0]) && u.priceRatio[0] > 0 && u.priceRatio[0] < 0.99 && fin(u.priceRatio[1]) && u.priceRatio[1] >= 1 && fin(u.priceRatio[2]) && u.priceRatio[2] > 0);
+	const hasPr = !!(u.priceRatio && fin(u.priceRatio[0]) && u.priceRatio[0] > 0 && u.priceRatio[0] < 0.99 && fin(u.priceRatio[1]) && u.priceRatio[1] >= 0 && fin(u.priceRatio[2]) && u.priceRatio[2] >= 0);
 	const hasBurst = typeof u.burstAlive === "boolean";
 	const hasQc = !!(u.quantumSample && fin(u.quantumSample[0]) && u.quantumSample[0] > 0 && fin(u.quantumSample[1]) && u.quantumSample[1] >= MIN_EXPECT);
 	const willDirty = hasCall || u.explicit || u.total >= 2048 || b >= 0 || hasSysKill || hasSess || hasPr || hasBurst || hasQc;
@@ -679,19 +685,29 @@ export function record(
 	return f.models[key] ?? { bins: {}, n: 0 };
 }
 
-/** Extract exact observed [r, w, out] price ratios (normalized to input = 1) from a billed assistant usage object, or null when unbilled. */
+/** Extract observed [r, w, out] price ratios (normalized to input = 1) from a billed assistant usage object, or null when unbilled.
+ *  Uses 0 sentinel for unobserved w (cw < 200 or cost.cacheWrite <= 0) and unobserved out (output < 50 or cost.output <= 0)
+ *  so explicit-cache warm turns without large cacheWrite never poison w = 1.25 -> 1.0 or pollute out EWMA. */
 export function extractPriceRatio(u: Any): [number, number, number] | null {
 	const c = u?.cost;
 	if (!c || typeof c !== "object") return null;
 	const inp = Number(u.input) || 0, cr = Number(u.cacheRead) || 0, cw = Number(u.cacheWrite) || 0, out = Number(u.output) || 0;
 	const ci = Number(c.input) || 0, ccr = Number(c.cacheRead) || 0, ccw = Number(c.cacheWrite) || 0, co = Number(c.output) || 0;
-	if (!(inp >= 100 && ci > 0 && cr >= 1000 && ccr > 0)) return null;
+	if (!(inp >= 200 && ci >= 1e-4 && cr >= 1000 && ccr > 0)) return null;
 	const pi = ci / inp;
 	const r = (ccr / cr) / pi;
-	const w = cw >= 1000 && ccw > 0 ? (ccw / cw) / pi : 1;
-	const o = out >= 50 && co > 0 ? (co / out) / pi : 4 * w;
-	if (!(Number.isFinite(r) && r >= 0.005 && r <= 0.95 && Number.isFinite(w) && w >= 1 && w <= 4 && Number.isFinite(o) && o >= 0.5 && o <= 25)) return null;
-	return [+r.toFixed(5), +w.toFixed(4), +o.toFixed(4)];
+	if (!(Number.isFinite(r) && r >= 0.005 && r <= 0.95)) return null;
+	let w = 0;
+	if (cw >= 200 && ccw > 0) {
+		const rawW = (ccw / cw) / pi;
+		if (Number.isFinite(rawW) && rawW >= 1 && rawW <= 4) w = +rawW.toFixed(4);
+	}
+	let o = 0;
+	if (out >= 50 && co > 0) {
+		const rawO = (co / out) / pi;
+		if (Number.isFinite(rawO) && rawO >= 0.5 && rawO <= 25) o = +rawO.toFixed(4);
+	}
+	return [+r.toFixed(5), w, o];
 }
 
 /** Persisted observed price ratios for `key`, if any. */

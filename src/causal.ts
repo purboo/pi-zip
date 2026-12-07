@@ -81,25 +81,36 @@ export function supersededIndices(blocks: Block[], calls: Calls): SupersessionRe
 	}
 	for (const arr of byTool.values()) {
 		if (arr.length < 2) continue;
+		// O(N) exact clean map for S2 & exact S1 (eliminates O(N^2) blowup on 3,000-call marathon branches)
+		const lastCleanExact = new Map<string, number>();
+		for (let i = 0; i < arr.length; i++) {
+			if (!arr[i].isError && arr[i].norm.length >= 2) lastCleanExact.set(arr[i].norm, i);
+		}
 		for (let i = 0; i < arr.length - 1; i++) {
 			const a = arr[i];
-			for (let j = i + 1; j < arr.length; j++) {
+			const lastClean = a.norm.length >= 2 ? (lastCleanExact.get(a.norm) ?? -1) : -1;
+			if (lastClean > i) {
+				s2.add(a.idx);
+				all.add(a.idx);
+				if (a.isError) s1.add(a.idx);
+			}
+			// Bounded forward scan: S3_tight only checks deltaAsst <= 10; fuzzy S1 only scans when a.isError (<= 32 calls ahead)
+			const maxScan = a.isError && !s1.has(a.idx) ? Math.min(arr.length, i + 33) : arr.length;
+			for (let j = i + 1; j < maxScan; j++) {
 				const b = arr[j];
+				const da = b.asst - a.asst;
+				if (da > 10 && (!a.isError || s1.has(a.idx))) break;
 				const exact = a.norm.length >= 2 && a.norm === b.norm;
 				const sim = exact ? 1 : tokenJaccard(a.toks, b.toks);
-				if (a.isError && !b.isError && (exact || sim >= 0.70)) {
+				if (a.isError && !b.isError && !s1.has(a.idx) && (exact || sim >= 0.70)) {
 					s1.add(a.idx);
 					all.add(a.idx);
 				}
-				if (exact && !b.isError) {
-					s2.add(a.idx);
-					all.add(a.idx);
-				}
-				if (b.asst - a.asst <= 10 && (a.isError ? (exact || sim >= 0.50) : sim >= 0.70)) {
+				if (da <= 10 && !s3.has(a.idx) && (a.isError ? (exact || sim >= 0.50) : sim >= 0.70)) {
 					s3.add(a.idx);
 					all.add(a.idx);
 				}
-				if (s1.has(a.idx) && s2.has(a.idx) && s3.has(a.idx)) break;
+				if (s3.has(a.idx) && (!a.isError || s1.has(a.idx))) break;
 			}
 		}
 	}
@@ -170,16 +181,19 @@ function structuralBoundaryBonus(blocks: Block[], k: number): number {
 export function selectSemanticCut(blocks: Block[], calls: Calls, candCuts: number[]): number {
 	if (candCuts.length <= 1) return candCuts[0];
 	const n = blocks.length;
-	const winStart = Math.max(0, n - NCUT_MAX_WINDOW);
-	const winLen = n - winStart;
+	// Center the NCUT_MAX_WINDOW sweep around candCuts so long uncompacted sessions (n > 512) never lose entity edges around early cuts
+	const mid = (candCuts[0] + candCuts[candCuts.length - 1]) >> 1;
+	const winStart = Math.max(0, Math.min(Math.max(0, n - NCUT_MAX_WINDOW), mid - (NCUT_MAX_WINDOW >> 1)));
+	const winEnd = Math.min(n, winStart + NCUT_MAX_WINDOW);
+	const winLen = winEnd - winStart;
 
-	// Build recency-decayed entity co-occurrence edges within [winStart, n) via sweep-line difference arrays
+	// Build recency-decayed entity co-occurrence edges within [winStart, winEnd) via sweep-line difference arrays
 	const cutDiff = new Float64Array(winLen + 1);
 	const deg = new Float64Array(winLen);
 	const lastSeen = new Map<string, Array<{ relIdx: number; asst: number }>>();
 	let asst = 0;
 
-	for (let i = winStart; i < n; i++) {
+	for (let i = winStart; i < winEnd; i++) {
 		const b = blocks[i];
 		if (b.kind === "assistant") asst++;
 		if (b.kind === "summary") continue;

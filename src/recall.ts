@@ -287,7 +287,11 @@ function addTextTrigramsToBloom(lowerText: string, bits: Uint8Array, mask: numbe
 
 function getDocBloom(key: string, text: string): Uint8Array {
 	const hit = docBloomCache.get(key);
-	if (hit) return hit;
+	if (hit) {
+		docBloomCache.delete(key);
+		docBloomCache.set(key, hit);
+		return hit;
+	}
 	const bits = new Uint8Array(DOC_BLOOM_BYTES);
 	addTextTrigramsToBloom(text.toLowerCase(), bits, DOC_BLOOM_BYTES * 8 - 1);
 	if (docBloomCache.size >= MAX_CACHED_DOCS) {
@@ -300,7 +304,11 @@ function getDocBloom(key: string, text: string): Uint8Array {
 
 function getPoolBloom(poolKey: string, items: Array<RecallItem & { text: string }>, keys: string[]): Uint8Array {
 	const hit = poolBloomCache.get(poolKey);
-	if (hit) return hit;
+	if (hit) {
+		poolBloomCache.delete(poolKey);
+		poolBloomCache.set(poolKey, hit);
+		return hit;
+	}
 	const bits = new Uint8Array(POOL_BLOOM_BYTES);
 	const mask = POOL_BLOOM_BYTES * 8 - 1;
 	for (let i = 0; i < items.length; i++) {
@@ -325,7 +333,15 @@ function getPoolBloom(poolKey: string, items: Array<RecallItem & { text: string 
 	return bits;
 }
 
-/** Conservative 100%-lossless DNF trigram extractor for JS RegExp (returns null whenever any OR-branch lacks a mandatory >=3-byte literal). */
+/** Accept only UTF-16 code units immune to JS RegExp `/i` Canonicalize-vs-toLowerCase collisions and surrogate splitting (100% ASCII + 100% CJK). */
+function safeTrigramChar(ch: string): string | null {
+	const code = ch.charCodeAt(0);
+	if (code < 128) return ch.toLowerCase();
+	if (code >= 0xd800 && code <= 0xdfff) return null;
+	return ch.toLowerCase() === ch && ch.toUpperCase() === ch ? ch : null;
+}
+
+/** Conservative 100%-lossless DNF trigram extractor for JS RegExp (returns null whenever any OR-branch lacks a mandatory >=3-byte safe literal). */
 export function extractRegexDnfTrigrams(pattern: string, isLiteral: boolean): Uint32Array[] | null {
 	const trigramHashes = (low: string): Uint32Array => {
 		const buf = Buffer.from(low, "utf8");
@@ -335,24 +351,38 @@ export function extractRegexDnfTrigrams(pattern: string, isLiteral: boolean): Ui
 		return Uint32Array.from(set);
 	};
 	if (isLiteral) {
-		const low = pattern.toLowerCase();
-		if (low.length !== pattern.length) return null;
-		const hs = trigramHashes(low);
-		return hs.length ? [hs] : null;
+		const set = new Set<number>();
+		let run = "";
+		const flush = () => {
+			if (Buffer.byteLength(run, "utf8") >= 3) for (const h of trigramHashes(run)) set.add(h);
+			run = "";
+		};
+		for (let i = 0; i < pattern.length; i++) {
+			const s = safeTrigramChar(pattern[i]);
+			if (s !== null) run += s;
+			else flush();
+		}
+		flush();
+		return set.size ? [Uint32Array.from(set)] : null;
 	}
+	// Bail out cleanly on hex/unicode/control/octal/property/named-backref escapes or any non-(?:...) extension/modifier group
+	if (/(?:\\(?:[xucpPk0-7])|\(\?(?!:))/.test(pattern)) return null;
 	let pat = pattern.trim();
 	while (pat.startsWith("(") && pat.endsWith(")")) {
-		if (pat.startsWith("(?=") || pat.startsWith("(?!") || pat.startsWith("(?<")) break;
-		let depth = 0, wrapsWhole = true;
+		if (pat.startsWith("(?") && !pat.startsWith("(?:")) break;
+		let depth = 0, ic = false, wrapsWhole = true;
 		for (let i = 0; i < pat.length; i++) {
-			if (pat[i] === "\\") { i++; continue; }
-			if (pat[i] === "(") depth++;
-			else if (pat[i] === ")") {
+			const ch = pat[i];
+			if (ch === "\\" && i + 1 < pat.length) { i++; continue; }
+			if (ic) { if (ch === "]") ic = false; continue; }
+			if (ch === "[") { ic = true; continue; }
+			if (ch === "(") depth++;
+			else if (ch === ")") {
 				depth--;
 				if (depth === 0 && i < pat.length - 1) { wrapsWhole = false; break; }
 			}
 		}
-		if (!wrapsWhole) break;
+		if (!wrapsWhole || depth !== 0) break;
 		pat = pat.startsWith("(?:") ? pat.slice(3, -1) : pat.slice(1, -1);
 	}
 	const rawBranches: string[] = [];
@@ -379,7 +409,13 @@ export function extractRegexDnfTrigrams(pattern: string, isLiteral: boolean): Ui
 		for (let i = 0; i < br.length; i++) {
 			const ch = br[i];
 			if (ic) { if (ch === "\\" && i + 1 < br.length) i++; else if (ch === "]") ic = false; continue; }
-			if (d > 0) { if (ch === "\\" && i + 1 < br.length) i++; else if (ch === "(") d++; else if (ch === ")") d--; continue; }
+			if (d > 0) {
+				if (ch === "\\" && i + 1 < br.length) i++;
+				else if (ch === "[") ic = true;
+				else if (ch === "(") d++;
+				else if (ch === ")") d--;
+				continue;
+			}
 			if (ch === "[") { flush(); ic = true; continue; }
 			if (ch === "(") { flush(); d = 1; continue; }
 			if (ch === "^" || ch === "$" || ch === ".") { flush(); continue; }
@@ -403,9 +439,9 @@ export function extractRegexDnfTrigrams(pattern: string, isLiteral: boolean): Ui
 				else flush();
 				continue;
 			}
-			const low = ch.toLowerCase();
-			if (low.length !== 1) { flush(); continue; }
-			run += low;
+			const safe = safeTrigramChar(ch);
+			if (safe === null) { flush(); continue; }
+			run += safe;
 		}
 		flush();
 		const set = new Set<number>();
@@ -455,8 +491,8 @@ export function searchOutputs(outputs: Array<RecallItem & { text: string }>, gre
 	let stopped = false;
 	const t0 = Date.now();
 
-	// Conservative whole-doc pre-check (100% lossless except negative lookarounds across newline boundaries)
-	const safeWholeRe = !(re.source.includes("(?!") || re.source.includes("(?<!"))
+	// Conservative whole-doc pre-check (disabled on any non-(?:...) lookaround or ES2025 modifier group like (?-m:...))
+	const safeWholeRe = !/\(\?(?!:)/.test(re.source)
 		? new RegExp(re.source, re.flags.includes("m") ? re.flags : re.flags + "m")
 		: null;
 	// 2-Level CGT + Compact Fixed Bloom when pool is large and DNF trigrams are losslessly extractable

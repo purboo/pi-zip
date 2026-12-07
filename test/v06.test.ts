@@ -2,14 +2,15 @@
 import { describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, basename, join } from "node:path";
 import { normalizeCallArgs, selectSemanticCut, supersededIndices } from "../src/causal.ts";
 import { grow, lawOf } from "../src/core.ts";
 import { burstEvictRate, cacheQuantumOf, detectQuantum, extractPriceRatio, lawPrices, loadStats, priceRatioOf, record } from "../src/learn.ts";
-import { handleFor, makePlaceholder, PH_MAX_CHARS } from "../src/placeholder.ts";
-import { buildBlocks, lawTerms, plan, planContext, toolCallIndex } from "../src/plan.ts";
-import { extractRegexDnfTrigrams, searchOutputs } from "../src/recall.ts";
+import { clipMid, handleFor, makePlaceholder, PH_MAX_CHARS } from "../src/placeholder.ts";
+import { buildBlocks, lawTerms, plan, planContext, quantumFloor, toolCallIndex } from "../src/plan.ts";
+import { extractRegexDnfTrigrams, grepMatcher, searchOutputs } from "../src/recall.ts";
 import { buildCut, parseSummary, skeleton } from "../src/summary.ts";
+import { clip, safeSlice } from "../src/util.ts";
 
 const U = (id: string, text: string) => ({ sourceEntry: { id, type: "message", message: { role: "user", content: text, timestamp: 1 } }, messages: [{ role: "user", content: text, timestamp: 1 }] });
 const A = (id: string, calls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>, text = "ok") => ({
@@ -54,14 +55,34 @@ describe("v0.6 P1: pure-structural JSON-envelope dominant-payload unpacking + Kr
 		expect(ph).toContain("truncated JSON unpacked");
 		expect(ph).toContain("ECONNREFUSED");
 	});
+
+	test("early warnings never drown out late FATAL errors, and UTF-16 surrogates are never split", () => {
+		const log = [
+			...Array.from({ length: 160 }, (_, i) => `warning: unused local var_${i} in module_${i}.ts`),
+			"FATAL: segfault in worker_pool_99 at checkpoint 42",
+			"done emoji line 😀🚀🔥🎉✨🌟💎🎯".repeat(12),
+		].join("\n");
+		const ph = makePlaceholder(log, "bash", "cargo build", handleFor("e_warn"), 8, { isError: true })!;
+		expect(ph.length).toBeLessThanOrEqual(PH_MAX_CHARS);
+		expect(ph).toContain("worker_pool_99");
+		const hasLoneSurrogate = (s: string) => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+		expect(hasLoneSurrogate(ph)).toBe(false);
+		expect(hasLoneSurrogate(clip("😀".repeat(40), 15))).toBe(false);
+		expect(hasLoneSurrogate(clipMid("😀".repeat(40), 15))).toBe(false);
+		expect(hasLoneSurrogate(safeSlice("a😀b", 0, 2))).toBe(false);
+	});
 });
 
 describe("v0.6 P2: lossless 2-Level CGT + Compact Fixed Bloom grep acceleration (I2: 0 false negatives)", () => {
-	test("exact parity with brute-force regex scan across 96 outputs, multi-branch ORs, CJK, and negative lookarounds", () => {
+	test("exact parity with brute-force regex scan across 96 outputs, adversarial escapes, Unicode case-folds, and modifiers", () => {
 		const outputs = Array.from({ length: 96 }, (_, i) => {
 			const lines = Array.from({ length: 30 }, (_, l) => `doc ${i} line ${l} val=${(i * 31 + l * 7) % 997}`);
 			if (i === 17) lines[12] = "critical: AlphaSignal_X99 triggered in worker";
 			if (i === 53) lines[20] = "resolved: BetaMarker_K42 complete";
+			if (i === 70) lines[4] = "hello ABC abcdef \x01xyz code 9abc here";
+			if (i === 71) lines[6] = "greek abςcd and unit 10µm and (a+)+abςcd";
+			if (i === 72) lines[8] = "result is )abc here and just bar here and say hello world";
+			if (i === 73) lines[9] = "line1\nfoo\nline3\nsay ab😀 here";
 			if (i === 88) lines[5] = "lookup: \u4e2d\u6587\u6807\u8bb0_Z7 found here";
 			if (i === 91) lines[10] = "lookahead_foo_end";
 			return { handle: handleFor(`doc_${i}`), text: lines.join("\n"), tool: "bash", label: `bash cmd_${i}`, turn: i + 1 };
@@ -73,16 +94,31 @@ describe("v0.6 P2: lossless 2-Level CGT + Compact Fixed Bloom grep acceleration 
 			"lookahead_foo(?!bar)",
 			"^doc 53 line 20",
 			"NonExistent_Pattern_ABC123|StillMissing_XYZ789",
+			// All 12 Round-4 Red-Team P0-1 adversarial reproductions (must have 0 false negatives!)
+			"\\u0041\\u0042\\u0043",
+			"\\x41bcdef",
+			"\\cAxyz",
+			"\\071abc",
+			"ab\u03c3cd",
+			"10\u03bcm",
+			"(a+)+ab\u03c3cd",
+			"([)]abc)",
+			"([)]foo)?bar",
+			"(?i:hello)",
+			"(?-m:^foo$)",
+			"ab😀?",
 		];
 		expect(extractRegexDnfTrigrams("AlphaSignal_X99|BetaMarker_K42", false)).not.toBeNull();
 		expect(extractRegexDnfTrigrams("a|b", false)).toBeNull(); // <3 bytes -> conservative fallback
 		for (const q of queries) {
 			const fast = searchOutputs(outputs, q);
-			// Independent ground-truth brute-force count of matching docs
-			const re = new RegExp(q, "i");
+			const { re } = grepMatcher(q);
 			const expectedHandles = outputs.filter((o) => o.text.split("\n").some((l) => re.test(l))).map((o) => o.handle).reverse();
 			expect(fast.sections.map((s) => s.handle)).toEqual(expectedHandles);
 		}
+		// Also verify (?-m:^foo$) works on tiny pool (< 64) where safeWholeRe runs directly
+		const tiny = searchOutputs([{ handle: handleFor("tiny_mod"), text: "line1\nfoo\nline3", tool: "bash", turn: 1 }], "(?-m:^foo$)");
+		expect(tiny.matched).toBe(1);
 	});
 });
 
@@ -131,17 +167,28 @@ describe("v0.6 P3 & P4: causal supersession (S1/S2/S3_tight), Sweep-Line NCut, P
 		expect(pick1).toBe(u2Idx); // clean boundary between auth_token_parser and cache_billing_engine!
 	});
 
-	test("Prefix-Suffix Theorem 1B satisfies exact Topkis MP monotonicity across P in [0, 1]", () => {
-		const entries: any[] = [U("u0", "start"), A("ax", [], "prose ".repeat(16_000))];
-		for (let i = 0; i < 8; i++) {
-			entries.push(U(`u${i + 1}`, `turn ${i + 1}`));
-			entries.push(A(`a${i + 1}`, [{ id: `c${i + 1}`, name: "bash", arguments: { command: `run_job_${i}` } }]));
-			entries.push(R(`r${i + 1}`, `c${i + 1}`, "bash", `job ${i} output line\n`.repeat(500)));
-			entries.push(A(`z${i + 1}`, [], "done"));
+	test("Sweep-Line NCut semantic cut selector centers window on candCuts even when n > 512", () => {
+		const entries: any[] = [];
+		for (let i = 0; i < 650; i++) {
+			const topic = i < 120 ? "alpha_billing_engine.ts" : "beta_search_router.ts";
+			entries.push(U(`u${i}`, `work on ${topic}`));
+			entries.push(A(`a${i}`, [], `updated ${topic} step_${i}`));
 		}
+		const blocks = buildBlocks(entries);
+		const calls = toolCallIndex(blocks);
+		const boundary = blocks.findIndex((b) => b.entryId === "u120");
+		const cands = [boundary - 4, boundary - 2, boundary, boundary + 2];
+		expect(selectSemanticCut(blocks, calls, cands)).toBe(boundary);
+	});
+
+	test("Prefix-Suffix Theorem 1B satisfies exact Topkis MP monotonicity including P = 0 vs P = 0.0001 (P0-2)", () => {
+		const entries: any[] = [U("u0", "start"), A("ax", [], "prose ".repeat(22_000))];
+		entries.push(U("u1", "t1"), A("a1", [{ id: "c1", name: "bash", arguments: { command: "cmd_1" } }]), R("r1", "c1", "bash", "x\n".repeat(10_000)), A("z1", [], "ok"));
+		entries.push(U("u2", "t2"), A("a2", [{ id: "c2", name: "bash", arguments: { command: "cmd_2" } }]), R("r2", "c2", "bash", "y\n".repeat(8_000)), A("z2", [], "ok"));
+		entries.push(U("u3", "t3"), A("a3", [{ id: "c3", name: "bash", arguments: { command: "cmd_3" } }]), R("r3", "c3", "bash", "z\n".repeat(14_000)), A("z3", [], "ok"));
 		entries.push(U("uP", "prev"), A("aP", [], "ok"), U("uN", "now"));
 		const pr = lawPrices("automatic", false, { r: 0.0584, w: 1, out: 6, n: 10, lastTs: Date.now() });
-		const grid = [0, 0.1, 0.25, 0.49, 0.51, 0.75, 0.9, 1.0];
+		const grid = [0, 0.0001, 0.1, 0.25, 0.49, 0.51, 0.75, 0.9, 1.0];
 		const afters = grid.map((pWarm) => {
 			const res = plan(entries, { cwd: ".", promptPending: false, coldCap: 40_000, model: { contextWindow: 1_000_000 }, law: { pr, g: 2_500, pWarm } });
 			return res ? res.f.ctxAfterFolds : Infinity;
@@ -149,6 +196,9 @@ describe("v0.6 P3 & P4: causal supersession (S1/S2/S3_tight), Sweep-Line NCut, P
 		for (let i = 1; i < afters.length; i++) {
 			expect(afters[i]).toBeGreaterThanOrEqual(afters[i - 1] - 1e-6); // A(P1) <= A(P2) unconditionally!
 		}
+		// Lean T6_iii quantumFloor conservative lower bound
+		expect(quantumFloor(15_000, { q: 128, tailOff: 0 })).toBe(14_976);
+		expect(quantumFloor(15_000, { q: 1, tailOff: 2049 })).toBe(12_951);
 	});
 });
 
@@ -171,34 +221,55 @@ describe("v0.6 P5 & P6: summary narrative unstarvation, usage-derived true kappa
 		expect(parsed.errors.items.join("\n")).toContain("active_unresolved_error"); // active error preserved!
 		expect(sk.text).toContain("(×2)"); // retry chain collapsed!
 		expect(parsed.cmds.items.length).toBeGreaterThanOrEqual(2);
-		// Verify buildCut unstarves narrative budget when scale.c = 1.8
-		let gotMaxTokens = 0;
-		const p = planContext(entries, { cwd: ".", promptPending: false, coldCap: 100 });
-		if (p) {
-			const pCal = { ...p, cutIdx: blocks.length - 1, firstKeptEntryId: "u2", prefixTokens: 10_000, summaryTokensPlanned: 3_800, scale: { O: 0, c: 1.8 } };
-			await buildCut(pCal as any, {
-				complete: async (_m: any, req: any) => { gotMaxTokens = req.maxTokens; return { content: [{ type: "text", text: "## Decisions\nok" }], stopReason: "stop" }; },
-				model: { id: "m", provider: "p" },
-				apiKey: "k",
-				signal: new AbortController().signal,
-			});
-			expect(gotMaxTokens).toBeGreaterThan(1_000); // unstarved (was starved to 300 when scale.c=1.8!)
-		}
+		// Live non-dead buildCut test verifying scale.c=1.8 unstarves the narrative prompt word budget (was 180 words -> >= 1000 words!)
+		let promptText = "";
+		const mockPlan: any = {
+			blocks,
+			calls: toolCallIndex(blocks),
+			folds: [],
+			cutIdx: blocks.length - 1,
+			firstKeptEntryId: "u2",
+			prefixTokens: 40_000,
+			summaryTokensPlanned: 3_500, // tok4 under c=1.8 (~6,300 real tokens)
+			sumTrigger: "cold",
+			scale: { O: 0, c: 1.8 },
+			ctxTokens: 60_000,
+			ctxAfterFolds: 60_000,
+			userTurns: 2,
+		};
+		const cut = await buildCut(mockPlan, {
+			model: { id: "m", provider: "p" },
+			modelRegistry: { getApiKey: async () => "k", complete: async (_m: any, req: any) => { promptText = JSON.stringify(req); return { content: [{ type: "text", text: "## Decisions\nok" }], stopReason: "stop" }; } },
+		}, new AbortController().signal);
+		expect(cut.llmOk).toBe(true);
+		const wordMatch = /Stay under about (\d+) words/.exec(promptText);
+		expect(wordMatch).not.toBeNull();
+		expect(Number(wordMatch![1])).toBeGreaterThanOrEqual(1_000);
 	});
 
-	test("extractPriceRatio, detectQuantum (q=128 & tailOff=2049, 0 FPR on noise), and burstEvictRate persist cleanly via WAL", () => {
+	test("extractPriceRatio never poisons explicit-cache w=1.25 on warm turns, detectQuantum has 0 FPR, and WAL cleans up cleanly", () => {
 		const geminiRatio = extractPriceRatio({ input: 2000, cacheRead: 50_000, cacheWrite: 0, output: 500, cost: { input: 0.005, cacheRead: 0.0073, cacheWrite: 0, output: 0.0075 } });
 		expect(geminiRatio).not.toBeNull();
 		expect(geminiRatio![0]).toBeCloseTo(0.0584, 3);
+		expect(geminiRatio![1]).toBe(0); // unobserved cacheWrite sentinel
 		expect(geminiRatio![2]).toBeCloseTo(6.0, 2);
+		// Explicit-cache warm turn with small cw=100 (unobserved w -> sentinel 0) MUST keep w=1.25, NOT drop to 1.0!
+		const claudeWarm = extractPriceRatio({ input: 300, cacheRead: 50_000, cacheWrite: 100, output: 200, cost: { input: 0.0009, cacheRead: 0.015, cacheWrite: 0.000375, output: 0.003 } });
+		expect(claudeWarm).not.toBeNull();
+		expect(claudeWarm![1]).toBe(0);
+		const claudePr = lawPrices("explicit", false, { r: claudeWarm![0], w: claudeWarm![1], out: claudeWarm![2], n: 5, lastTs: Date.now() });
+		expect(claudePr.w).toBe(1.25);
+		expect(claudePr.r).toBeCloseTo(0.1, 3);
 
-		// Difference-GCD detects q=128 and modal tailOff=2049 with 0 false positives on pseudo-random noise
+		// Difference-GCD detects q=128 (m >= 8) and modal tailOff=2049 with 0 false positives on noise or tiny n=7
 		expect(detectQuantum(Array.from({ length: 10 }, (_, i) => 12800 + i * 384), [])).toEqual({ q: 128, tailOff: 0 });
+		expect(detectQuantum(Array.from({ length: 7 }, (_, i) => 12800 + i * 512), [])).toEqual({ q: 1, tailOff: 0 }); // tiny n=7 guarded!
 		expect(detectQuantum(Array.from({ length: 10 }, (_, i) => 40000 + i * 773), Array.from({ length: 10 }, () => 2049))).toEqual({ q: 1, tailOff: 2049 });
 		expect(detectQuantum([10311, 14923, 19841, 24107, 29717, 35111, 41203, 47809], [17, 83, 411, 29, 912, 55, 307, 619])).toEqual({ q: 1, tailOff: 0 });
 
-		// WAL persistence round-trip + storm r_eff check
+		// WAL persistence round-trip + storm r_eff check + clean WAL dir teardown
 		const path = join(tmpdir(), `pi-zip-v06-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
+		const walDir = join(dirname(path), `.${basename(path)}.wal`);
 		try {
 			for (let i = 0; i < 22; i++) {
 				record("p/gem", {
@@ -217,17 +288,15 @@ describe("v0.6 P5 & P6: summary narrative unstarvation, usage-derived true kappa
 			const b = burstEvictRate(st, "p/gem");
 			expect(b.q0).toBeGreaterThan(0.15);
 			expect(b.n).toBeGreaterThan(15);
-			// Active-burst competing-risks EOQ raises gain (folds earlier, matching Lean T7_i)
 			const learnedPr = lawPrices("automatic", false, pr);
 			const calm = lawTerms(70_000, 40_000, 1, null, learnedPr, 2_500, 0, 20_000, 20_000, 0, 0);
 			const storm = lawTerms(70_000, 40_000, 1, null, learnedPr, 2_500, 0, 20_000, 20_000, 0, 0.20);
 			expect(storm.phi).toBeGreaterThan(calm.phi);
-			// Catoni grow() stays smooth and bounded
 			expect(grow(2_500, [2_500, 2_500], 500_000).g).toBeLessThan(6_000);
-			expect(lawOf([], { model: { provider: "p", id: "gem" }, ent: st.models["p/gem"], g: 2_500, justEdited: false, priceRatio: pr, burstQ0: 0.20 }, 1).burstQ0).toBe(0.20);
+			expect(lawOf([], { model: { provider: "p", id: "gem" }, ent: st.models["p/gem"], g: 2_500, justEdited: false, priceRatio: pr, burstQ0: 0.20, quantum: { q: 1, tailOff: 2049 } }, 1).quantum?.tailOff).toBe(2049);
 		} finally {
 			rmSync(path, { force: true });
-			rmSync(`${path}.wal`, { recursive: true, force: true });
+			rmSync(walDir, { recursive: true, force: true });
 		}
 	});
 });

@@ -501,3 +501,56 @@ fn nt_a_summary_must_remove_more_than_it_writes() {
     assert!(changed > 0, "the trace observes a summary decision");
     assert!(!holds(&Run::new(trace, obs), "NT"));
 }
+
+/// v0.6: Prefix-Suffix Theorem 1B must reduce (never expand) folds as P increases (Lean T6_ii_topkis_mp / MP).
+#[test]
+fn mp_prefix_suffix_monotone_sign() {
+    let t = lines(&[
+        "world explicit known ttl=300 true=300 survival=none c=1 sys=3000 window=200000 native interactive",
+        "prompt",
+        "call npm 20K",
+        "say 60K",
+        "prompt +10s",
+        "call npm 25K",
+        "say 100",
+        "prompt +10s",
+        "say 100",
+        "prompt +10s",
+        "say 100",
+    ]);
+    // Mutating solvePrefixSuffix to run ONLY at P < 0.5 (returning full v.folds at P >= 0.5) makes P = 0.75 remove more than P = 0.25, breaching MP!
+    caught("mp-ps-sign", "plan.ts", "if (!cands.length || law.pWarm <= 0 || !v.folds.length)", "if (!cands.length || law.pWarm <= 0 || law.pWarm >= 0.5 || !v.folds.length)", "MP", &t);
+}
+
+/// v0.6: selectPlan & solvePrefixSuffix must price warm folds with real Tsuf >= A - U_q (never 0) so A2 catches overly optimistic warm folds.
+#[test]
+fn lw_tsuf_cannot_be_zeroed() {
+    let t = lines(&[
+        W,
+        "prompt",
+        "call npm 30K",
+        "say 100",
+        "prompt +10s",
+        "call npm 20K",
+        "say 100",
+        "prompt +10s",
+        "say 100",
+    ]);
+    caught_all(
+        "lw-tsuf-zero",
+        "plan.ts",
+        &[
+            ("const gPen = dw * Math.max(0, B - xMin) + sumRisk;", "const gPen = 0;", 1),
+            ("const Tsuf = isCut ? A : Math.max(0, A - Uq);", "const Tsuf = isCut ? A : 0;", 1),
+        ],
+        &["A2"],
+        &t,
+    );
+}
+
+/// v0.6: na_safe_snap must adopt ready cuts in cuts[..=bound] (haveLe) before inspecting (bound, semMaxPre] (NA).
+#[test]
+fn na_snap_keeps_ready_below_bound() {
+    let t = trace_file("na-ready-native.trace");
+    caught("na-snap-order", "plan.ts", "const haveLe = cuts.filter((k) => k <= bound && ready.has(blocks[k].entryId!) && pre[k] >= 2 * readySize(k)).pop();", "const haveLe = undefined as number | undefined;", "NA", &t);
+}

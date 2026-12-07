@@ -37,7 +37,8 @@ export interface Learned {
 	justEdited: boolean; // the newest response answered a request that first carried an edit (no back-to-back warm rewrites)
 	h?: number; // finite-horizon session termination hazard rate (0 until >= 5 sessions observed)
 	priceRatio?: PriceRatioStat; // usage.cost-derived r/w/out ratios (absent on unbilled models -> CLASS_RATIOS fallback)
-	burstQ0?: number; // sub-30s active-burst eviction rate (active only under eviction storms q0 >= 0.05, n >= 10)
+	burstQ0?: number; // sub-30s active-burst eviction rate (active only under eviction storms q0 >= 0.10, n >= 20)
+	quantum?: { q: number; tailOff: number }; // discovered KV-cache block quantum & tail offset for Lean T6_iii floor
 }
 
 /** What the planner reads besides the branch: the model, the working directory, the system prompt and tools, Pi's compaction reserve,
@@ -185,6 +186,7 @@ export const lawOf = (branch: Any[], lam: Learned, pWarm: number): Law => ({
 	pWarm,
 	...(lam.h && lam.h > 0 ? { h: lam.h } : {}),
 	...(lam.burstQ0 && lam.burstQ0 >= 0.10 ? { burstQ0: lam.burstQ0 } : {}),
+	...(lam.quantum && (lam.quantum.q > 1 || lam.quantum.tailOff > 0) ? { quantum: lam.quantum } : {}),
 });
 
 // ---- plan ---------------------------------------------------------------------------------------------------------------------

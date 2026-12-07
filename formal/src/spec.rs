@@ -1220,7 +1220,7 @@ pub fn law_mismatch(r: &R, i: usize) -> Option<String> {
         let pcls = g.pr.as_ref().map(|p| p.cls.as_str()).unwrap_or("");
         let learned = g.pr.as_ref().is_some_and(|p| p.src == "learned");
         if learned {
-            if !(pr.r > 0.0 && pr.w >= pr.r && pr.out > 0.0 && pcls == cls) {
+            if !(pr.r > 0.0 && pr.r < 1.0 && pr.w >= 1.0 && pr.w >= pr.r && pr.out > 0.0 && pcls == cls) {
                 return Some(format!("{} learned prices {pcls} r={} w={} out={} invalid for {cls}", g.at, pr.r, pr.w, pr.out));
             }
         } else if (pr.r - want.r).abs() > 1e-9 || (pr.w - want.w).abs() > 1e-9 || (pr.out - want.out).abs() > 1e-9 || pcls != cls {

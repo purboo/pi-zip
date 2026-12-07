@@ -726,23 +726,43 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 			if (res?.msg.isError && !sup.s1.has(res.idx)) errors.push(`- ${c.name} ${shortArgs(a)}: ${clip(resText, 200)}`);
 		}
 	}
-	// Collapse S1 error retries, S2 exact repeats, and failed retry bursts to newest/resolving handle with (×N) (never merge distinct successful commands)
+	// O(N) collapse of S1 error retries, S2 exact repeats, and failed retry bursts to newest/resolving handle with (×N)
 	const cmdAbsorbed = new Uint8Array(cmdEntries.length);
 	const cmdCounts = new Uint16Array(cmdEntries.length).fill(1);
+	const nextCleanExact = new Map<string, number>();
+	const nextCleanFor = new Int32Array(cmdEntries.length).fill(-1);
+	for (let i = cmdEntries.length - 1; i >= 0; i--) {
+		const norm = cmdEntries[i].norm;
+		const nx = norm.length >= 2 ? (nextCleanExact.get(norm) ?? -1) : -1;
+		nextCleanFor[i] = nx;
+		if (!cmdEntries[i].isError && norm.length >= 2) nextCleanExact.set(norm, i);
+	}
 	for (let i = 0; i < cmdEntries.length - 1; i++) {
 		const a = cmdEntries[i];
-		for (let j = i + 1; j < cmdEntries.length; j++) {
+		const nxExact = nextCleanFor[i];
+		if (!a.isError) {
+			if (a.norm.length >= 4 && nxExact > i) {
+				cmdAbsorbed[i] = 1;
+				cmdCounts[nxExact] += cmdCounts[i];
+			}
+			continue;
+		}
+		// a.isError: check bounded forward window (<= 16 commands) for fuzzy S1/S3_err, falling back to exact S1 nextCleanFor
+		let absorbedBy = -1;
+		const lim = Math.min(cmdEntries.length, i + 17);
+		for (let j = i + 1; j < lim; j++) {
 			const b = cmdEntries[j];
 			const exact = a.norm.length >= 2 && a.norm === b.norm;
 			const sim = exact ? 1 : tokenJaccard(a.toks, b.toks);
-			const s1Match = a.isError && !b.isError && (exact || sim >= 0.70);
-			const s2Match = a.norm.length >= 4 && exact && !b.isError;
-			const s3ErrBurst = a.isError && j - i <= 10 && (exact || sim >= 0.50);
-			if (s1Match || s2Match || s3ErrBurst) {
-				cmdAbsorbed[i] = 1;
-				cmdCounts[j] += cmdCounts[i];
+			if ((!b.isError && (exact || sim >= 0.70)) || (j - i <= 10 && (exact || sim >= 0.50))) {
+				absorbedBy = j;
 				break;
 			}
+		}
+		if (absorbedBy < 0 && nxExact > i) absorbedBy = nxExact;
+		if (absorbedBy >= 0) {
+			cmdAbsorbed[i] = 1;
+			cmdCounts[absorbedBy] += cmdCounts[i];
 		}
 	}
 	const cmds: string[] = [];
@@ -776,7 +796,7 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 				`To use what an output said, ${fileRecallHow(file)}${file.grep || file.bash ? ` (grep over ${file.dir} searches every earlier output)` : ""} rather than re-running or re-reading (results may differ). Folded blocks later in the conversation work the same way.`
 		: `Covers ${prefix.length} earlier messages. Their tool outputs are no longer in your context but are kept exactly: the 10-character code next to a command, file or call below is its handle. ` +
 				`To use what an output said, ${RECALL_TOOL} it (grep/range for a part; grep alone searches every earlier output) rather than re-running or re-reading (results may differ). Folded blocks later in the conversation work the same way.`;
-	const fixedChars = SUMMARY_MARK.length + introLine.length + 280; // headings overhead
+	const fixedChars = SUMMARY_MARK.length + introLine.length + 420; // headings + omitted-marker overhead so sk.text stays <= B_SKEL_CHARS
 	const sumLen = (xs: string[]) => xs.reduce((a, s) => a + s.length + 1, 0);
 	const prevHandles = handleRowsOf(previous).length;
 	const entDemand = Math.min(BUDGET.entities, Math.max(200, (now.length + prevHandles) * 45 + sumLen(prev.entities.items)));
@@ -811,13 +831,19 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 	out.push(...list(cmdsHead(dirs), mc, "older omitted"));
 	if (mo.kept.length) out.push(...list("## Other tool calls (time, handle)", mo, "older omitted"));
 	out.push(...list("## Errors", me, "older omitted"));
-	// index rows of this prefix that would read the same (same tool and arguments): each gets the first line of its output that tells it apart
+	// index rows of this prefix that would read the same (same tool and arguments): disambiguate the newest <= 64 rows per group (O(N), zero O(K^2) spread)
 	const groups = new Map<string, number[]>();
-	now.forEach((r, i) => groups.set(`${r.tool} ${r.args}`, [...(groups.get(`${r.tool} ${r.args}`) ?? []), i]));
+	for (let i = 0; i < now.length; i++) {
+		const key = `${now[i].tool} ${now[i].args}`;
+		let arr = groups.get(key);
+		if (!arr) groups.set(key, (arr = []));
+		arr.push(i);
+	}
 	for (const ix of groups.values()) {
 		if (ix.length < 2) continue;
-		const hints = distinctLines(ix.map((i) => nowText[i]), ix.map((i) => keyTexts(nowText[i])), [], INDEX_HINT);
-		ix.forEach((i, k) => hints[k] && (now[i].hint = hints[k]!));
+		const tailIx = ix.length > 64 ? ix.slice(-64) : ix;
+		const hints = distinctLines(tailIx.map((i) => nowText[i]), tailIx.map((i) => keyTexts(nowText[i])), [], INDEX_HINT);
+		tailIx.forEach((i, k) => hints[k] && (now[i].hint = hints[k]!));
 	}
 	// Tier 2 (M5): Monkey Entity Inverted Directory for repeated entities + Top-15 SSOT active entity keys
 	const listedSoFar = out.join("\n") + "\n" + tableText;
@@ -985,9 +1011,10 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, ti
 	const file = p.fileRecall; // zip_recall hidden by an allowlist: the summary names the recall files instead
 	const table = handleTable(rows, prev, file);
 	const sk = skeleton(prefix.filter((b) => b.kind !== "summary"), prev, table ?? "", file);
-	// Convert calibrated plan budget back to unscaled tok4 before subtracting tok4(sk.text) so scale.c > 1 never starves the narrative
-	const plannedTok4 = Math.max(p.summaryTokensPlanned, Math.min(SUMMARY_HARD_CAP, Math.round(p.summaryTokensPlanned * (p.scale?.c || 1))));
-	const nb = clamp(plannedTok4 - tok4(sk.text), 300, NARRATIVE_MAX);
+	// Convert calibrated plan budget back to tok4 (clamped to <= SUMMARY_HARD_CAP) so scale.c > 1 never starves the narrative while strictly respecting SUMMARY_HARD_CHARS
+	const plannedTok4 = Math.min(SUMMARY_HARD_CAP, Math.max(p.summaryTokensPlanned, Math.round(p.summaryTokensPlanned * Math.min(p.scale?.c || 1, 2.0))));
+	const maxNarrByHardCap = Math.max(300, Math.floor((SUMMARY_HARD_CHARS - sk.text.length - (table ? table.length + 1 : 0)) / 4));
+	const nb = clamp(plannedTok4 - tok4(sk.text), 300, Math.min(NARRATIVE_MAX, maxNarrByHardCap));
 	const prevAt = prefix[0]?.kind === "summary" ? Number(prefix[0].msg.timestamp) || 0 : 0;
 	const prevNarr = previousNarrative(prev, prevAt, Math.min(B_NARR_CHARS, narrativeWords(nb, true) * PREV_CHARS_PER_WORD));
 	const nar = await narrative(prefix, ctx, nb, signal, prevNarr, timeoutMs, sk.topEntities);

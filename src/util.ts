@@ -18,9 +18,24 @@ export const clamp = (x: number, lo: number, hi: number) => Math.min(Math.max(x,
 /** f(), or `fallback` when it throws (a host API that may be missing or fail). */
 export const attempt = <T>(f: () => T, fallback: T): T => { try { return f(); } catch { return fallback; } };
 
+/** UTF-16 surrogate-pair safe slice: never leaves a lone high surrogate at the cut boundary (or lone low surrogate at start). */
+export function safeSlice(s: string, start: number, end = s.length): string {
+	let a = Math.max(0, start), b = Math.min(s.length, end);
+	if (a > 0 && a < s.length) {
+		const ca = s.charCodeAt(a), cp = s.charCodeAt(a - 1);
+		if (ca >= 0xdc00 && ca <= 0xdfff && cp >= 0xd800 && cp <= 0xdbff) a++;
+	}
+	if (b > a && b < s.length) {
+		const cb = s.charCodeAt(b - 1);
+		if (cb >= 0xd800 && cb <= 0xdbff) b--;
+	}
+	return s.slice(a, b);
+}
+
 export function clip(s: string, n: number): string {
-	s = s.replace(/\s+/g, " ").trim();
-	return s.length > n ? s.slice(0, n - 1) + "…" : s;
+	const raw = s.length > n * 4 + 256 ? safeSlice(s, 0, n * 4 + 256) : s;
+	const clean = raw.replace(/\s+/g, " ").trim();
+	return clean.length > n ? safeSlice(clean, 0, Math.max(0, n - 1)) + "…" : clean;
 }
 
 /** UTC time of a persisted timestamp (ms) as MM-DD HH:MM UTC. Placeholders and summaries must keep the same bytes

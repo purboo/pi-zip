@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import type { Block, Calls } from "./plan.ts";
 import { type FileRecall, fileRecallHow } from "./recallfile.ts";
-import { type Any, attempt, clip, fmtWhen, textOf } from "./util.ts";
+import { type Any, attempt, clip, fmtWhen, safeSlice, textOf } from "./util.ts";
 
 export const PH_MARK = "[folded by pi-zip";
 export const RECALL_TOOL = "zip_recall";
@@ -22,6 +22,8 @@ export interface KeyLine {
 }
 
 const PHI = (Math.sqrt(5) - 1) / 2;
+const FATAL_ERR_RE = /\b(?:fatal|panic|traceback|exception|error|fail(?:ed|ure)?|segfault|enoent|enospc|eacces|econnrefused)\b/i;
+const WARN_LINE_RE = /\bwarning\b/i;
 const ERROR_LINE_RE = /error|fail|exception|warning|traceback|panic|fatal/i;
 const ID_LINE_RE = /\b[A-Z]{2,}-[A-Z0-9-]{3,}\b/;
 const KEYVAL_LINE_RE = /\b[A-Za-z_][A-Za-z0-9_.-]*=(?:"[^"]*"|\S+)/;
@@ -31,15 +33,19 @@ const HEXISH_RE = /\b[0-9a-f]{8,}\b/gi;
 const ENTITY_VAL_RE = /(?:\/[A-Za-z0-9_.-]+){2,}|\b[A-Za-z0-9_.-]+\.[a-z]{1,5}\b|\b[A-Z]{2,}-[A-Z0-9-]{2,}\b|\b[0-9A-Za-z]{20,}\b/;
 const PROSE_HELP_RE = /\b(?:use|run|call|pass|try|press|see|specify|provide|omit)\b.{3,80}\b(?:to|for|with|when|instead)\b/i;
 const ERR_VAL_RE = /\b(?:error|failed|failure|exception|traceback|timed out|timeout|aborted|enoent|enospc|eacces|econnrefused|panic|fatal)\b/i;
+const LINE_SCAN_CAP = 2_048; // bound per-line regex/template cost so 50 MB single-line blobs never stall the event loop
+
+const headOf = (line: string): string => (line.length > LINE_SCAN_CAP ? safeSlice(line, 0, LINE_SCAN_CAP) : line);
 
 const hexLike = (line: string): boolean => {
-	for (const m of line.matchAll(HEXISH_RE)) if (/[a-f]/i.test(m[0]) && /\d/.test(m[0])) return true;
+	const s = headOf(line);
+	for (const m of s.matchAll(HEXISH_RE)) if (/[a-f]/i.test(m[0]) && /\d/.test(m[0])) return true;
 	return false;
 };
 
 /** Normalize numbers, hex hashes, UUIDs, and timestamps to detect repetitive log/warning spam templates. */
 const normTemplate = (line: string): string =>
-	line
+	headOf(line)
 		.trim()
 		.replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<T>")
 		.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<U>")
@@ -108,18 +114,20 @@ function collectLineCands(text: string, maxCands = 128, leafIdx = 0, lineClip = 
 	const seenNo = new Set<number>();
 	const pushIdx = (i: number) => {
 		if (i < 0 || i >= L || seenNo.has(i + 1) || cands.length >= maxCands) return;
-		const s = lines[i];
+		const s = headOf(lines[i]);
 		if (!s.trim()) return;
 		const t = normTemplate(s);
 		const cnt = tplCount.get(t) ?? 1;
 		if (cnt >= 3 && i !== tplFirst.get(t) && i !== tplLast.get(t)) return;
 		seenNo.add(i + 1);
 		const isFirst = i === 0, isLast = i === L - 1;
-		const isErr = ERROR_LINE_RE.test(s);
+		const isFatal = FATAL_ERR_RE.test(s);
+		const isWarn = !isFatal && WARN_LINE_RE.test(s);
+		const isErr = isFatal || isWarn || ERROR_LINE_RE.test(s);
 		const isHead = HEADING_LINE_RE.test(s.trim());
 		const isId = ID_LINE_RE.test(s) || hexLike(s) || KEYVAL_LINE_RE.test(s) || LABEL_NUM_RE.test(s);
 		const why: KeyLine["why"] = isFirst ? "first" : isLast ? "last" : isErr ? "error" : "id";
-		let rel = isFirst ? 2.5 : isLast ? 3.0 : isErr ? 4.0 : isHead ? 2.2 : isId ? 2.0 : 0.7;
+		let rel = isFirst ? 2.5 : isLast ? 3.0 : isFatal ? 4.8 : isErr ? 2.6 : isHead ? 2.2 : isId ? 2.0 : 0.7;
 		if (cnt >= 3 && i === tplLast.get(t)) rel += 0.3;
 		const dup = cnt >= 3 && i === tplFirst.get(t) ? cnt : 0;
 		const shown = clip(s, lineClip);
@@ -130,13 +138,30 @@ function collectLineCands(text: string, maxCands = 128, leafIdx = 0, lineClip = 
 
 	pushIdx(0);
 	pushIdx(L - 1);
-	// Guarantee 100% error-line visibility up to 8,000 lines (fast single-pass scan; Kronecker handles >8,000 and non-error diversity)
-	const errCap = Math.min(L, 8_000);
-	for (let i = 0; i < errCap && cands.length < maxCands; i++) if (ERROR_LINE_RE.test(lines[i])) pushIdx(i);
-	for (const i of scanIdx) if (i >= errCap && ERROR_LINE_RE.test(lines[i])) pushIdx(i);
-	for (const i of scanIdx) if (HEADING_LINE_RE.test(lines[i].trim())) pushIdx(i);
+	// Scan FATAL/ERROR lines first across up to 50,000 lines (reserving head + tail error slots so early warnings never drown out late FATALs)
+	const errCap = Math.min(L, 50_000);
+	const fatalHits: number[] = [];
+	for (let i = 0; i < errCap; i++) if (FATAL_ERR_RE.test(headOf(lines[i]))) fatalHits.push(i);
+	if (fatalHits.length <= 48) {
+		for (const i of fatalHits) pushIdx(i);
+	} else {
+		for (let j = 0; j < 24; j++) pushIdx(fatalHits[j]);
+		for (let j = fatalHits.length - 24; j < fatalHits.length; j++) pushIdx(fatalHits[j]);
+	}
+	// Then warnings (capped so repetitive warnings cannot crowd out headings/ids/Kronecker diversity)
+	let warnAdded = 0;
 	for (const i of scanIdx) {
-		const s = lines[i];
+		if (warnAdded >= 16 || cands.length >= maxCands) break;
+		const h = headOf(lines[i]);
+		if (WARN_LINE_RE.test(h) && !FATAL_ERR_RE.test(h)) {
+			const before = cands.length;
+			pushIdx(i);
+			if (cands.length > before) warnAdded++;
+		}
+	}
+	for (const i of scanIdx) if (HEADING_LINE_RE.test(headOf(lines[i]).trim())) pushIdx(i);
+	for (const i of scanIdx) {
+		const s = headOf(lines[i]);
 		if (ID_LINE_RE.test(s) || hexLike(s) || KEYVAL_LINE_RE.test(s) || LABEL_NUM_RE.test(s)) pushIdx(i);
 	}
 	for (let k = 1; cands.length < maxCands && k < 400; k++) pushIdx(Math.floor(((k * PHI) % 1) * L));
@@ -169,10 +194,14 @@ function packSubmodLines(cands: SubmodCand[], maxLines: number, budgetChars: num
 		const iL = cands.findIndex((c) => c.why === "last");
 		if (iL >= 0 && !used[iL] && sel.length < maxLines && cands[iL].cost <= rem) take(iL);
 	}
-	// Guarantee up to 2 highest-salience error lines survive budget packing before cost-ratio greedy (A1 soundness)
+	// Guarantee up to 2 highest-salience error lines (descending rel -> FATAL beats warning, earliest tie-break for A1) survive before cost-ratio greedy
+	const errOrder = Array.from({ length: m }, (_, i) => i)
+		.filter((i) => !used[i] && cands[i].why === "error")
+		.sort((a, b) => cands[b].rel - cands[a].rel || cands[a].no - cands[b].no);
 	let errKept = 0;
-	for (let i = 0; i < m && errKept < 2 && sel.length < maxLines; i++) {
-		if (!used[i] && cands[i].why === "error" && cands[i].cost <= rem) {
+	for (const i of errOrder) {
+		if (errKept >= 2 || sel.length >= maxLines) break;
+		if (cands[i].cost <= rem) {
 			take(i);
 			errKept++;
 		}
@@ -495,7 +524,7 @@ export function extractToc(text: string, maxChars = 140): string {
 	const cap = Math.min(lines.length, 3_000);
 	const anchors: string[] = [];
 	for (let i = 0; i < cap && anchors.length < 8; i++) {
-		const m = TOC_HEADING_RE.exec(lines[i].trim());
+		const m = TOC_HEADING_RE.exec(headOf(lines[i]).trim());
 		if (!m) continue;
 		const title = (m[1] ?? m[2] ?? m[3] ?? "").replace(/\s+/g, " ").trim();
 		if (!title || title.length < 2) continue;
@@ -513,12 +542,14 @@ export function extractToc(text: string, maxChars = 140): string {
 	return count >= 2 ? out : "";
 }
 
-/** Collapse whitespace and cut to `n` chars keeping head AND tail (the distinguishing part of a path or command is often its end). */
+/** Collapse whitespace and cut to `n` chars keeping head AND tail (surrogate-pair safe). */
 export function clipMid(s: string, n: number): string {
-	s = s.replace(/\s+/g, " ").trim();
-	if (s.length <= n) return s;
+	const raw = s.length > n * 6 + 512 ? safeSlice(s, 0, n * 3 + 256) + " " + safeSlice(s, s.length - (n * 3 + 256)) : s;
+	const clean = raw.replace(/\s+/g, " ").trim();
+	if (clean.length <= n) return clean;
 	const head = Math.ceil((n - 1) * 0.6);
-	return s.slice(0, head) + "…" + s.slice(s.length - (n - 1 - head));
+	const tail = Math.max(0, n - 1 - head);
+	return safeSlice(clean, 0, head) + "…" + (tail > 0 ? safeSlice(clean, clean.length - tail) : "");
 }
 
 const ARG_CHARS = 90;
@@ -675,13 +706,19 @@ const countNewlines = (s: string): number => {
 const unescapeJsonFragment = (raw: string): string =>
 	raw.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
 
-/** Normalize an embedded JSON string payload into multi-line text for Kronecker + submodular packing. */
+/** Normalize an embedded JSON string payload into multi-line text for Kronecker + submodular packing (head+tail safe for >28KB single-line blobs). */
 function normalizeEmbeddedText(val: string): string {
 	let s = val;
 	if (countNewlines(s) < 2 && s.includes("\\n")) s = s.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\t/g, "\t");
 	if (countNewlines(s) < 2 && s.length >= 500) {
 		const chunks: string[] = [];
-		for (let pos = 0; pos < s.length && chunks.length < 400; pos += 110) chunks.push(s.slice(pos, pos + 110));
+		const step = 140;
+		if (s.length <= 28_000) {
+			for (let pos = 0; pos < s.length && chunks.length < 200; pos += step) chunks.push(safeSlice(s, pos, pos + step));
+		} else {
+			for (let pos = 0; pos < 14_000; pos += step) chunks.push(safeSlice(s, pos, pos + step));
+			for (let pos = Math.max(14_000, s.length - 14_000); pos < s.length; pos += step) chunks.push(safeSlice(s, pos, pos + step));
+		}
 		return chunks.join("\n");
 	}
 	return s;
@@ -927,7 +964,11 @@ export function makePlaceholder(text: string, tool: string, args: string, handle
 					byVal.set(lf.value, { path: lf.path || "(root)", val: lf.value, len: lf.value.length, nl: countNewlines(lf.value) });
 				}
 			}
-			const distinctLong = [...byVal.values()].sort((a, b) => b.len - a.len);
+			const distinctLong = [...byVal.values()].sort((a, b) => {
+				const am = a.nl >= 2 || a.val.includes("\\n") ? 1 : 0;
+				const bm = b.nl >= 2 || b.val.includes("\\n") ? 1 : 0;
+				return bm - am || b.len - a.len;
+			});
 			const maxMulti = distinctLong.find((x) => x.nl >= 2 || x.val.includes("\\n"))?.len ?? 0;
 
 			if (maxMulti >= 400 && distinctLong.length > 0) {
@@ -952,13 +993,13 @@ export function makePlaceholder(text: string, tool: string, args: string, handle
 				const packBudget = Math.max(40, bodyBudget - hdrReserve);
 				const perLeafCands = Math.max(48, Math.floor(128 / chosen.length));
 				const allCands: SubmodCand[] = [];
-				for (let li = 0; li < chosen.length; li++) allCands.push(...collectLineCands(normTexts[li], perLeafCands, li, 110));
+				for (let li = 0; li < chosen.length; li++) allCands.push(...collectLineCands(normTexts[li], perLeafCands, li, 160));
 				const packed = packSubmodLines(allCands, maxPackLines, packBudget, false);
 				rawBodyLines = [...metaLines];
 				let curLeaf = -1;
 				for (const k of packed) {
 					if (k.leafIdx !== curLeaf) { curLeaf = k.leafIdx; rawBodyLines.push(leafHeaders[curLeaf]); }
-					rawBodyLines.push(`${k.no}: ${clip(k.text, 110)}${k.dup ? ` (×${k.dup} similar)` : ""}`);
+					rawBodyLines.push(`${k.no}: ${clip(k.text, 160)}${k.dup ? ` (×${k.dup} similar)` : ""}`);
 				}
 			} else {
 				intro = `key fields kept (JSON; path: value, long strings show their end; up to ${keep}):`;
@@ -989,8 +1030,8 @@ export function makePlaceholder(text: string, tool: string, args: string, handle
 						bodyBudget -= tocLine.length + 1;
 					}
 					const pathTag = `.${clipMid(trInfo.dominant.key, 36)} (${normTxt.split("\n").length}L, truncated):`;
-					const packed = packSubmodLines(collectLineCands(normTxt, 128, 0, 110), maxPackLines, Math.max(40, bodyBudget - pathTag.length - 1), false);
-					rawBodyLines = [...metaLines, pathTag, ...packed.map((k) => `${k.no}: ${clip(k.text, 110)}${k.dup ? ` (×${k.dup} similar)` : ""}`)];
+					const packed = packSubmodLines(collectLineCands(normTxt, 128, 0, 160), maxPackLines, Math.max(40, bodyBudget - pathTag.length - 1), false);
+					rawBodyLines = [...metaLines, pathTag, ...packed.map((k) => `${k.no}: ${clip(k.text, 160)}${k.dup ? ` (×${k.dup} similar)` : ""}`)];
 				} else {
 					intro = `key fields kept (JSON; path: value, long strings show their end; up to ${keep}):`;
 					rawBodyLines = trInfo.metaLines;
@@ -1027,7 +1068,7 @@ export function makePlaceholder(text: string, tool: string, args: string, handle
 	let out = parts.join("\n");
 	if (out.length > PH_MAX_CHARS) {
 		out = `${header}\n${footer}`;
-		if (out.length > PH_MAX_CHARS) out = out.slice(0, PH_MAX_CHARS);
+		if (out.length > PH_MAX_CHARS) out = safeSlice(out, 0, PH_MAX_CHARS);
 	}
 	return out;
 }

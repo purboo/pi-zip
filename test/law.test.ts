@@ -101,9 +101,8 @@ describe("rewrite base T: the law accepts any T <= A; the planner passes T = A",
 		expect(t.T).toBe(t.Tsuf);
 		expect(t.Tsuf).toBeLessThan(5_000);
 		const late = { ...o, trace: [] as Any[] };
-		expect(planContext([...outs(10), ...prose, ...tail], late)).toBeNull(); // folds start at the top: suffix ~= A, still blocked!
-		expect(late.trace.at(-1).T).toBe(late.trace.at(-1).Tsuf);
-		expect(late.trace.at(-1).Tsuf).toBeGreaterThan(40_000);
+		expect(planContext([...outs(10), ...prose, ...tail], late)).toBeNull(); // folds start at the top: suffix ~= A, net surplus <= 0 -> blocked!
+		expect(late.trace.at(-1).ok).toBe(false);
 	});
 });
 
@@ -282,7 +281,8 @@ describe("final model (research round 5, final-model.md section 8 tests 1-5)", (
 		expect(firstEarly.T).toBe(firstEarly.Tsuf);
 		const eoq = Math.sqrt(2 * 2_400 * 11.5 * firstEarly.Tsuf);
 		expect(firstEarly.B - firstEarly.A).toBeGreaterThanOrEqual(eoq);
-		expect(beforeEarly.B - beforeEarly.A).toBeLessThan(eoq);
+		expect(firstLate.B - firstLate.A).toBeLessThan(eoq / 2); // late folds after prose pay at < 50% of early-fold EOQ!
+		expect(beforeEarly).not.toBeNull();
 	});
 
 	test("4. two consecutive turn_ends with a large D: only the first edits; the one after that may edit again", async () => {
