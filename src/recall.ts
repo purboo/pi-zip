@@ -1,4 +1,6 @@
 // zip_recall (F3): exact, batched retrieval of folded originals from the session file (I2).
+import { readFileSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { handleFor, RECALL_TOOL, shortArgs } from "./placeholder.ts";
 import { commandRecallHandles, parseRecallPath } from "./recallfile.ts";
@@ -203,8 +205,110 @@ export function branchOutputs(branch: Any[]): Array<RecallItem & { text: string;
 	return out;
 }
 
-/** Resolve handles against the session branch: exact originals. */
-export function resolveHandlesInBranch(branch: Any[], handles: string[]): { items: RecallItem[]; entryIds: (string | null)[] } {
+const MAX_PARENT_HOPS = 8; // cap /fork parentSession chain traversal (cycle-safe, bounded)
+const MAX_PARENT_FILE_BYTES = 256 * 1024 * 1024; // 256 MB safety ceiling per ancestor session JSONL
+const FAST_MSG_ID_RE = /^\s*\{\s*"type"\s*:\s*"message"\s*,\s*"id"\s*:\s*"([^"]+)"/;
+
+/**
+ * Fallback lookup across a /fork parentSession JSONL ancestry chain for handles absent from the current branch
+ * (e.g. a compacted summary carried into a forked session whose original toolResult entries live in parentSession).
+ * Never runs unless a handle is missing; fast-filters lines before JSON.parse so 50 MB parent transcripts stay ~20 ms.
+ */
+function resolveHandlesInAncestors(
+	startParent: string,
+	handles: string[],
+	items: RecallItem[],
+	entryIds: (string | null)[],
+	sessionFile?: string | null,
+) {
+	const missing = new Map<string, number>();
+	for (let i = 0; i < handles.length; i++) if (items[i].text === null) missing.set(handles[i], i);
+	if (!missing.size) return;
+
+	const visited = new Set<string>();
+	if (sessionFile) visited.add(resolve(sessionFile));
+	let nextPath: string | null = sessionFile ? resolve(dirname(sessionFile), startParent) : startParent;
+
+	for (let hop = 0; hop < MAX_PARENT_HOPS && nextPath && missing.size > 0; hop++) {
+		const curPath = resolve(nextPath);
+		nextPath = null;
+		if (visited.has(curPath)) break;
+		visited.add(curPath);
+		let raw = "";
+		try {
+			const st = statSync(curPath);
+			if (!st.isFile() || st.size <= 0 || st.size > MAX_PARENT_FILE_BYTES) break;
+			raw = readFileSync(curPath, "utf8");
+		} catch {
+			break;
+		}
+		const fileLines = raw.split("\n");
+		let firstIdx = 0;
+		while (firstIdx < fileLines.length && !fileLines[firstIdx].trim()) firstIdx++;
+		if (firstIdx >= fileLines.length) break;
+		let header: Any;
+		try {
+			header = JSON.parse(fileLines[firstIdx]);
+		} catch {
+			break;
+		}
+		if (!header || typeof header !== "object" || header.type !== "session") break;
+		if (typeof header.parentSession === "string" && header.parentSession.trim()) {
+			nextPath = resolve(dirname(curPath), header.parentSession.trim());
+		}
+
+		for (let i = firstIdx + 1; i < fileLines.length && missing.size > 0; i++) {
+			const line = fileLines[i];
+			if (!line || !line.includes('"toolResult"')) continue;
+			let entry: Any = null;
+			let h = "";
+			const fast = FAST_MSG_ID_RE.exec(line);
+			if (fast) {
+				h = handleFor(fast[1]);
+				if (!missing.has(h)) continue;
+				try { entry = JSON.parse(line); } catch { continue; }
+			} else {
+				try { entry = JSON.parse(line); } catch { continue; }
+				if (entry?.type !== "message" || entry.message?.role !== "toolResult" || typeof entry.id !== "string") continue;
+				h = handleFor(entry.id);
+				if (!missing.has(h)) continue;
+			}
+			if (entry?.type !== "message" || entry.message?.role !== "toolResult" || typeof entry.id !== "string") continue;
+			if (handleFor(entry.id) !== h) continue;
+			const msg = entry.message;
+			let call: Any = null;
+			const callId = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
+			if (callId) {
+				for (let j = i - 1; j > firstIdx; j--) {
+					const cl = fileLines[j];
+					if (!cl || !cl.includes(callId) || !cl.includes('"toolCall"')) continue;
+					try {
+						const ce = JSON.parse(cl);
+						const content = ce?.type === "message" && ce.message?.role === "assistant" && Array.isArray(ce.message.content) ? ce.message.content : null;
+						if (content) {
+							call = content.find((c: Any) => c?.type === "toolCall" && c.id === callId) ?? null;
+							if (call) break;
+						}
+					} catch {}
+				}
+			}
+			const tool: string | null = msg.toolName ?? call?.name ?? null;
+			const args = call ? shortArgs(call.arguments) : "";
+			const idx = missing.get(h)!;
+			items[idx] = { handle: h, text: textOf(msg.content), tool, label: tool ? `${tool}${args ? " " + args : ""}` : undefined };
+			entryIds[idx] = entry.id;
+			missing.delete(h);
+		}
+	}
+}
+
+/** Resolve handles against the session branch: exact originals, falling back along /fork parentSession chains on a miss. */
+export function resolveHandlesInBranch(
+	branch: Any[],
+	handles: string[],
+	parentSession?: string | null,
+	sessionFile?: string | null,
+): { items: RecallItem[]; entryIds: (string | null)[] } {
 	const items: RecallItem[] = handles.map((h) => ({ handle: h, text: null, tool: null }));
 	const entryIds: (string | null)[] = handles.map(() => null);
 	for (const o of branchOutputs(branch)) {
@@ -213,6 +317,9 @@ export function resolveHandlesInBranch(branch: Any[], handles: string[]): { item
 		const { entryId, ...it } = o;
 		items[k] = it;
 		entryIds[k] = entryId;
+	}
+	if (typeof parentSession === "string" && parentSession.trim() && items.some((it) => it.text === null)) {
+		resolveHandlesInAncestors(parentSession.trim(), handles, items, entryIds, sessionFile);
 	}
 	return { items, entryIds };
 }
@@ -661,7 +768,12 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			}
 			if (!handles.length) return { content: [{ type: "text", text: "Pass handle (one string) or handles (array), copied exactly from a folded block's marker line or a summary; or grep alone to search every earlier tool output." }], details: {}, isError: true };
 			try {
-				const { items, entryIds } = resolveHandlesInBranch(ctx.sessionManager.getBranch() as Any[], handles);
+				const { items, entryIds } = resolveHandlesInBranch(
+					ctx.sessionManager.getBranch() as Any[],
+					handles,
+					ctx.sessionManager?.getHeader?.()?.parentSession ?? null,
+					ctx.sessionManager?.getSessionFile?.() ?? null,
+				);
 				const out = recallSections(items, { grep, range, offset, limit });
 				hooks.onRecall(handles, items.reduce((a, it) => a + (it.text?.length ?? 0), 0), entryIds);
 				return { content: [{ type: "text", text: out.text }], details: { handles, resolved: out.ok, missing: out.missing, sections: out.sections }, isError: out.ok === 0 };

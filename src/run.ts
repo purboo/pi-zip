@@ -555,7 +555,12 @@ export class Zip implements ZipControl {
 	private materializeHandles(ctx: Any, handles: string[]): Map<string, string> {
 		const sid = this.recallSid(ctx);
 		if (!sid || !handles.length) return new Map();
-		const { items } = resolveHandlesInBranch(this.branch(ctx), handles);
+		const { items } = resolveHandlesInBranch(
+			this.branch(ctx),
+			handles,
+			attempt(() => ctx?.sessionManager?.getHeader?.()?.parentSession ?? null, null),
+			attempt(() => ctx?.sessionManager?.getSessionFile?.() ?? null, null),
+		);
 		const found = items.filter((it): it is typeof it & { text: string } => it.text !== null);
 		const out = materialize(recallRoot(), sid, found.map((it) => ({ handle: it.handle, text: it.text })));
 		this.ledger({ type: "recall_file", handles: found.map((it) => it.handle), missing: handles.length - found.length, chars: found.reduce((a, it) => a + it.text.length, 0) });

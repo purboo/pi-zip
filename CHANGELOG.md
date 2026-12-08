@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1
+
+- **`/fork` parent-session recall fallback (`recall.ts`, `run.ts`)**: When `zip_recall` or file-recall misses a handle
+  in the current branch (e.g. a compacted summary handle carried across `/fork`), automatically walks the `parentSession`
+  ancestry chain (up to 8 hops, cycle-safe, verified `type === "session"` JSONL headers, fast pre-filtered scan) to
+  recover the exact original bytes and tool-call label with zero overhead on in-branch hits.
+- **Shannon-surprisal flat JSON array dedup (`placeholder.ts`)**: Replaced raw enum boosting in flat JSON arrays with
+  per-value Shannon surprisal $-\log_2(c(v)/N)$, fixed small-string entropy inflation (`log2(max(8, n))` floor),
+  deduplicated repeated `(arrPath, key, value)` entries so majority/constant fields appear once while rare minority
+  values and high-cardinality identifiers fill the budget, and enforced `maxChars` in priority order before restoring
+  document order so newest/highest-signal items are never clipped by earlier backfill.
+
 ## 0.6.0
 
 - **Monotone Prefix-Suffix Partition (`plan.ts`, `core.ts`, `learn.ts`)**: Upgraded warm-fold selection and pricing from

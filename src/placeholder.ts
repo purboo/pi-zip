@@ -323,7 +323,7 @@ function truncatedJsonFields(raw: string, keep: number): string[] | null {
 	return out.length >= 2 ? out.slice(0, keep) : null;
 }
 
-/** Normalized Shannon entropy H_val in [0, 1] over up to first 200 chars of a string value. */
+/** Normalized Shannon entropy H_val in [0, 1] over up to first 200 chars of a string value (3-bit floor avoids inflating 2-char tokens like "OK"). */
 function shannonNorm(s: string): number {
 	const n = Math.min(s.length, 200);
 	if (n <= 1) return 0;
@@ -337,12 +337,13 @@ function shannonNorm(s: string): number {
 		const p = cnt / n;
 		h -= p * Math.log2(p);
 	}
-	return Math.min(1, h / Math.log2(Math.min(n, 64)));
+	return Math.min(1, h / Math.log2(Math.max(8, Math.min(n, 64))));
 }
 
 /**
  * Pure structural JSON key-field selection (zero tool names, zero private key blacklists):
- * S_struct(v) = 4.0*I_err + 2.5*V_peer + 2.0*H_val + 1.5*I_entity - 3.0*I_staticTree - 2.0*I_proseHelp (+ recency bonus).
+ * combines error signal, peer variance + Shannon surprisal -log2(c(v)/N), string entropy, entity shape, and recency,
+ * while deduplicating repeated array `(arrPath, key, value)` entries so low-entropy majority values never crowd out unique fields.
  */
 export function jsonKeyFields(text: string, keep = 8, byPriority = false): string[] | null {
 	if (keep <= 0) return null;
@@ -355,162 +356,8 @@ export function jsonKeyFields(text: string, keep = 8, byPriority = false): strin
 		return truncatedJsonFields(env.json, keep);
 	}
 	if (!doc || typeof doc !== "object") return null;
-	const leaves: Leaf[] = [];
-	const arrKeyVals = new Map<string, { vals: Set<string>; count: number; totalItems: number }>();
-	const staticBranchStats = new Map<string, { leaves: number; longStr: number; err: number; depth: number; inArray: boolean }>();
-
-	const walk = (v: unknown, path: string, parent: string, key: string, depth: number, arrSlot?: { arrPath: string; idx: number; len: number }) => {
-		if (leaves.length >= JSON_MAX_LEAVES) return;
-		if (v && typeof v === "object" && depth < JSON_MAX_DEPTH) {
-			if (Array.isArray(v)) {
-				if (!v.length) {
-					leaves.push({ path, parent, key, depth, value: v, arraySlot: arrSlot });
-					return;
-				}
-				const len = v.length;
-				for (let i = 0; i < len; i++) {
-					const item = v[i];
-					const slot = item && typeof item === "object" && !Array.isArray(item) ? { arrPath: path || "$", idx: i, len } : arrSlot;
-					walk(item, `${path}[${i}]`, path, key, depth + 1, slot);
-				}
-			} else {
-				const ents = Object.entries(v as object);
-				if (!ents.length) {
-					leaves.push({ path, parent, key, depth, value: v, arraySlot: arrSlot });
-					return;
-				}
-				for (const [k, x] of ents) {
-					const seg = /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `.${JSON.stringify(k)}`;
-					walk(x, `${path}${seg}`, path, k, depth + 1, arrSlot);
-				}
-			}
-		} else {
-			leaves.push({ path, parent, key, depth, value: v, arraySlot: arrSlot });
-			if (arrSlot && arrSlot.len >= 2 && key) {
-				const ak = `${arrSlot.arrPath}\u0000${key}`;
-				const st = arrKeyVals.get(ak) ?? { vals: new Set<string>(), count: 0, totalItems: arrSlot.len };
-				st.count++;
-				if (st.vals.size < 64) st.vals.add(typeof v === "string" ? v.slice(0, 60) : String(v));
-				arrKeyVals.set(ak, st);
-			}
-			// Track top-level non-array object subtrees (e.g. static config/metadata dicts) purely by structure
-			const topBranch = /^\.[A-Za-z_$][\w$]*/.exec(path)?.[0] ?? "";
-			if (topBranch && depth >= 2) {
-				const bs = staticBranchStats.get(topBranch) ?? { leaves: 0, longStr: 0, err: 0, depth: 0, inArray: false };
-				bs.leaves++;
-				bs.depth = Math.max(bs.depth, depth);
-				if (arrSlot) bs.inArray = true;
-				if (typeof v === "string" && v.length > 80) bs.longStr++;
-				if (typeof v === "string" && ERR_VAL_RE.test(v)) bs.err++;
-				staticBranchStats.set(topBranch, bs);
-			}
-		}
-	};
-	walk(doc, "", "", "", 0);
-
-	const empty = (v: unknown) => v === null || v === false || v === "" || v === 0 || (typeof v === "object" && !!v && !Object.keys(v).length);
-	const scored: Array<{ i: number; score: number; isErr: boolean; isLong: boolean; peerVar: number }> = [];
-	let lastLongIdx = -1;
-	for (let i = leaves.length - 1; i >= 0; i--) {
-		const v = leaves[i].value;
-		if (typeof v === "string" && v.length > JSON_VAL) { lastLongIdx = i; break; }
-	}
-	for (let i = 0; i < leaves.length; i++) {
-		const lf = leaves[i];
-		if (empty(lf.value)) continue;
-		const str = typeof lf.value === "string" ? lf.value : typeof lf.value === "number" || typeof lf.value === "boolean" ? String(lf.value) : "";
-		const isErr = (JSON_ERR_KEY.test(lf.key) && !empty(lf.value)) || (typeof lf.value === "string" && ERR_VAL_RE.test(lf.value) && !PROSE_HELP_RE.test(lf.value));
-		let peerVar = 0;
-		let isDiscreteState = false;
-		let isLatestArrItem = false;
-		if (lf.arraySlot && lf.arraySlot.len >= 2) {
-			const ak = `${lf.arraySlot.arrPath}\u0000${lf.key}`;
-			const st = arrKeyVals.get(ak);
-			if (st && st.count >= 2) {
-				const u = st.vals.size;
-				peerVar = u <= 1 ? 0 : (u - 1) / Math.max(1, st.count - 1);
-				// Pure structural discrete state enum: 2..8 distinct short scalar values across >=3 homogeneous array items (zero key-name hardcoding)
-				if (u >= 2 && u <= 8 && st.count >= 3 && typeof lf.value !== "object" && str.length <= 40) {
-					peerVar = Math.max(peerVar, 1.0);
-					isDiscreteState = true;
-				}
-			}
-			isLatestArrItem = lf.arraySlot.idx === lf.arraySlot.len - 1;
-		}
-		const hVal = str.length >= 2 ? shannonNorm(str) : 0;
-		const isEntity = typeof lf.value === "string" && ENTITY_VAL_RE.test(lf.value) && lf.value.length <= 160;
-		const topBranch = /^\.[A-Za-z_$][\w$]*/.exec(lf.path)?.[0] ?? "";
-		const bs = topBranch ? staticBranchStats.get(topBranch) : undefined;
-		// Static scalar configuration subtree: non-array nested object of >=3 short scalar leaves with zero errors and zero long payloads
-		const isStaticTree = !!(bs && !bs.inArray && bs.leaves >= 3 && bs.longStr === 0 && bs.err === 0 && lf.depth >= 2 && !isErr);
-		const isProseHelp = typeof lf.value === "string" && lf.value.length >= 24 && PROSE_HELP_RE.test(lf.value);
-		const isLong = typeof lf.value === "string" && lf.value.length > JSON_VAL;
-
-		let score =
-			(isErr ? 4.0 : 0) +
-			2.5 * peerVar +
-			(isDiscreteState ? 2.2 : 0) +
-			2.0 * hVal +
-			(isEntity ? 1.5 : 0) -
-			(isStaticTree ? 3.0 : 0) -
-			(isProseHelp ? 2.0 : 0);
-		// Recency & newest-record preference for array elements and trailing result string
-		if (lf.arraySlot) score += isLatestArrItem ? 1.4 : -0.6;
-		if (i === lastLongIdx) score += 1.2;
-		scored.push({ i, score, isErr, isLong, peerVar });
-	}
-	if (!scored.length) return [];
-	// Higher score first; tie-break by earlier field order within the same object, else recency across records
-	scored.sort((a, b) => {
-		if (Math.abs(b.score - a.score) > 0.35) return b.score - a.score;
-		const la = leaves[a.i], lb = leaves[b.i];
-		if (la.parent === lb.parent) return a.i - b.i;
-		return b.i - a.i;
-	});
-
-	const picked: number[] = [];
-	const pickedSet = new Set<number>();
-	const seenKey = new Set<string>();
-	const add = (idx: number) => {
-		if (picked.length >= keep || pickedSet.has(idx)) return;
-		picked.push(idx);
-		pickedSet.add(idx);
-	};
-	// 1. Always admit error leaves first
-	for (const s of scored) if (s.isErr) add(s.i);
-	// 2. Admit top positive-signal structural fields while diversifying keys across array records
-	for (const s of scored) {
-		if (picked.length >= keep) break;
-		if (s.score <= 0 && picked.length > 0) continue;
-		const lf = leaves[s.i];
-		const kSig = `${lf.arraySlot?.arrPath ?? lf.parent}\u0000${lf.key}`;
-		if (lf.arraySlot && seenKey.has(kSig) && !s.isErr) continue;
-		seenKey.add(kSig);
-		add(s.i);
-	}
-	// 3. Ensure identity siblings of the newest selected record are represented if slots remain
-	const newest = picked.length ? Math.max(...picked) : -1;
-	if (newest >= 0 && picked.length < keep) {
-		const par = leaves[newest].parent;
-		for (let i = 0; i < leaves.length && picked.length < keep; i++) {
-			const lf = leaves[i];
-			if (lf.parent === par && typeof lf.value !== "object" && String(lf.value).length <= 60 && !empty(lf.value)) add(i);
-		}
-	}
-	// 4. Fill remaining slots only with positive-signal leaves (never backfill penalized static config or help prose when signal exists)
-	for (const s of scored) if (picked.length < keep && (s.score > 0 || picked.length === 0)) add(s.i);
-
-	const show = (v: unknown) => {
-		if (typeof v !== "string") {
-			try { return clip(JSON.stringify(v) ?? String(v), JSON_VAL); }
-			catch { return Array.isArray(v) ? "[…]" : "{…}"; }
-		}
-		// Unescape embedded newlines/markdown cleanly so trailing conclusions of giant embedded strings stay readable
-		const s = v.replace(/\\n/g, "\n").replace(/\s+/g, " ").trim();
-		return s.length > JSON_VAL ? JSON.stringify("…" + s.slice(-(JSON_VAL - 1))) : JSON.stringify(s);
-	};
-	const order = byPriority ? picked : [...picked].sort((a, b) => a - b);
-	return order.map((i) => `${clipMid(leaves[i].path || "(root)", 54)}: ${show(leaves[i].value)}`);
+	const walked = walkJsonDoc(doc);
+	return pickJsonMeta(walked, { maxFields: keep, maxChars: Number.POSITIVE_INFINITY, valClip: JSON_VAL, byPriority, headTailClip: false });
 }
 
 const TOC_HEADING_RE = /^(?:#{1,4}\s+(.+)|={3,}\s*([^=\n]{2,60}?)\s*={3,}|(?:export\s+)?(?:async\s+)?(?:function|class|interface|type|const\s+\w+\s*=\s*(?:async\s*)?\(|def|fn|pub\s+fn|struct|impl)\s+([A-Za-z_][\w$]*))/;
@@ -777,10 +624,10 @@ function inspectTruncatedJson(raw: string): { metaLines: string[]; dominant: { k
 	return dominant || metaLines.length >= 2 ? { metaLines, dominant } : null;
 }
 
-/** Walk a parsed JSON value once, collecting leaves, array peer variance, and static-subtree structure (zero key hardcoding). */
+/** Walk a parsed JSON value once, collecting leaves, per-value array frequencies, and static-subtree structure (zero key hardcoding). */
 function walkJsonDoc(doc: unknown) {
 	const leaves: Leaf[] = [];
-	const arrKeyVals = new Map<string, { vals: Set<string>; count: number; totalItems: number }>();
+	const arrKeyVals = new Map<string, { vals: Map<string, number>; count: number; totalItems: number }>();
 	const staticBranchStats = new Map<string, { leaves: number; longStr: number; err: number; depth: number; inArray: boolean }>();
 	const walk = (v: unknown, path: string, parent: string, key: string, depth: number, arrSlot?: { arrPath: string; idx: number; len: number }) => {
 		if (leaves.length >= JSON_MAX_LEAVES) return;
@@ -805,9 +652,12 @@ function walkJsonDoc(doc: unknown) {
 			leaves.push({ path, parent, key, depth, value: v, arraySlot: arrSlot });
 			if (arrSlot && arrSlot.len >= 2 && key) {
 				const ak = `${arrSlot.arrPath}\u0000${key}`;
-				const st = arrKeyVals.get(ak) ?? { vals: new Set<string>(), count: 0, totalItems: arrSlot.len };
+				const st = arrKeyVals.get(ak) ?? { vals: new Map<string, number>(), count: 0, totalItems: arrSlot.len };
 				st.count++;
-				if (st.vals.size < 64) st.vals.add(typeof v === "string" ? v.slice(0, 60) : String(v));
+				const vs = typeof v === "string" ? v.slice(0, 60) : String(v);
+				const prev = st.vals.get(vs);
+				if (prev !== undefined) st.vals.set(vs, prev + 1);
+				else if (st.vals.size < 64) st.vals.set(vs, 1);
 				arrKeyVals.set(ak, st);
 			}
 			const topBranch = /^\.[A-Za-z_$][\w$]*/.exec(path)?.[0] ?? "";
@@ -826,14 +676,21 @@ function walkJsonDoc(doc: unknown) {
 	return { leaves, arrKeyVals, staticBranchStats };
 }
 
-/** Pure-structural JSON field selector (compact metadata header when unpacking, or budget-filled pure JSON). */
+/** Pure-structural JSON field selector (compact metadata header when unpacking, or budget-filled pure JSON) with Shannon-surprisal array dedup. */
 function pickJsonMeta(
 	walked: ReturnType<typeof walkJsonDoc>,
-	opts: { maxFields: number; maxChars: number; valClip: number; excludeValues?: Set<string>; excludeMinStrLen?: number; headTailClip?: boolean },
+	opts: { maxFields: number; maxChars: number; valClip: number; excludeValues?: Set<string>; excludeMinStrLen?: number; headTailClip?: boolean; byPriority?: boolean },
 ): string[] {
 	const { leaves, arrKeyVals, staticBranchStats } = walked;
 	const empty = (v: unknown) => v === null || v === false || v === "" || v === 0 || (typeof v === "object" && !!v && !Object.keys(v).length);
 	const scored: Array<{ i: number; score: number; isErr: boolean }> = [];
+	let lastLongIdx = -1;
+	if (!opts.excludeValues) {
+		for (let i = leaves.length - 1; i >= 0; i--) {
+			const v = leaves[i].value;
+			if (typeof v === "string" && v.length > opts.valClip) { lastLongIdx = i; break; }
+		}
+	}
 	for (let i = 0; i < leaves.length; i++) {
 		const lf = leaves[i];
 		if (empty(lf.value)) continue;
@@ -848,10 +705,23 @@ function pickJsonMeta(
 			const st = arrKeyVals.get(`${lf.arraySlot.arrPath}\u0000${lf.key}`);
 			if (st && st.count >= 2) {
 				const u = st.vals.size;
+				const vs = typeof lf.value === "string" ? lf.value.slice(0, 60) : String(lf.value);
+				const valCnt = st.vals.get(vs) ?? 1;
+				const freq = valCnt / st.count;
+				// Normalized Shannon surprisal -log2(freq)/log2(N) in [0, 1]: 0 for constant values, 1 for unique values
+				const surprisal = freq >= 1 ? 0 : Math.min(1, -Math.log2(freq) / Math.log2(st.count));
 				peerVar = u <= 1 ? 0 : (u - 1) / Math.max(1, st.count - 1);
 				if (u >= 2 && u <= 8 && st.count >= 3 && typeof lf.value !== "object" && str.length <= 40) {
-					peerVar = Math.max(peerVar, 1.0);
-					isDiscreteState = true;
+					if (freq <= 0.5) {
+						// Rare/minority discrete state value (e.g. "running"/"failed"/"package" among majority "done"/"user")
+						peerVar = Math.max(peerVar, 1.0);
+						isDiscreteState = true;
+					} else {
+						// Majority enum value: downweight by its low surprisal so it never outranks unique identifiers
+						peerVar *= surprisal;
+					}
+				} else {
+					peerVar = 0.5 * peerVar + 0.5 * surprisal;
 				}
 			}
 			isLatestArrItem = lf.arraySlot.idx === lf.arraySlot.len - 1;
@@ -864,6 +734,7 @@ function pickJsonMeta(
 		const isProseHelp = typeof lf.value === "string" && lf.value.length >= 24 && PROSE_HELP_RE.test(lf.value);
 		let score = (isErr ? 4.0 : 0) + 2.5 * peerVar + (isDiscreteState ? 2.2 : 0) + 2.0 * hVal + (isEntity ? 1.5 : 0) - (isStaticTree ? 3.0 : 0) - (isProseHelp ? 2.0 : 0);
 		if (lf.arraySlot) score += isLatestArrItem ? 1.4 : -0.3;
+		if (i === lastLongIdx) score += 1.2;
 		if (opts.excludeValues && str.length <= 64 && lf.depth <= 2) score += 0.8;
 		scored.push({ i, score, isErr });
 	}
@@ -873,18 +744,25 @@ function pickJsonMeta(
 		const la = leaves[a.i], lb = leaves[b.i];
 		return la.parent === lb.parent ? a.i - b.i : b.i - a.i;
 	});
-	const picked: number[] = [], pickedSet = new Set<number>(), seenKey = new Set<string>(), seenVal = new Set<string>();
+	const picked: number[] = [], pickedSet = new Set<number>(), seenKey = new Set<string>(), seenVal = new Set<string>(), seenArrKeyVal = new Set<string>();
 	const add = (idx: number) => {
 		if (picked.length >= opts.maxFields || pickedSet.has(idx)) return;
-		const v = leaves[idx].value;
-		if (typeof v === "string" && v.length >= 24) {
-			if (seenVal.has(v)) return;
-			seenVal.add(v);
+		const lf = leaves[idx];
+		const v = lf.value;
+		if (typeof v === "string" && v.length >= 24 && seenVal.has(v)) return;
+		if (lf.arraySlot) {
+			// Deduplicate identical (arrPath, key, value) across array items so constant/majority values appear once, never spamming the tail
+			const avSig = `${lf.arraySlot.arrPath}\u0000${lf.key}\u0000${typeof v === "string" ? v.slice(0, 60) : String(v)}`;
+			if (seenArrKeyVal.has(avSig)) return;
+			seenArrKeyVal.add(avSig);
 		}
+		if (typeof v === "string" && v.length >= 24) seenVal.add(v);
 		picked.push(idx);
 		pickedSet.add(idx);
 	};
+	// 1. Always admit distinct error leaves first
 	for (const s of scored) if (s.isErr) add(s.i);
+	// 2. Admit top positive-signal structural fields while diversifying keys across array records
 	for (const s of scored) {
 		if (picked.length >= opts.maxFields) break;
 		if (s.score <= 0 && picked.length > 0) continue;
@@ -894,6 +772,18 @@ function pickJsonMeta(
 		seenKey.add(kSig);
 		add(s.i);
 	}
+	// 3. Ensure identity siblings of the newest selected record are represented when not unpacking an envelope
+	if (!opts.excludeValues && picked.length < opts.maxFields) {
+		const newest = picked.length ? Math.max(...picked) : -1;
+		if (newest >= 0) {
+			const par = leaves[newest].parent;
+			for (let i = 0; i < leaves.length && picked.length < opts.maxFields; i++) {
+				const lf = leaves[i];
+				if (lf.parent === par && typeof lf.value !== "object" && String(lf.value).length <= 60 && !empty(lf.value)) add(i);
+			}
+		}
+	}
+	// 4. Backfill remaining slots with distinct positive-signal leaves (no duplicate array key-values, no penalized static/help leaves)
 	for (const s of scored) if (picked.length < opts.maxFields && (s.score > 0 || picked.length === 0)) add(s.i);
 	const show = (v: unknown) => {
 		if (typeof v !== "string") {
@@ -904,19 +794,21 @@ function pickJsonMeta(
 		if (s.length <= opts.valClip) return JSON.stringify(s);
 		return opts.headTailClip ? JSON.stringify(clipMid(s, opts.valClip)) : JSON.stringify("…" + s.slice(-(opts.valClip - 1)));
 	};
-	const ordered = opts.excludeValues ? picked : [...picked].sort((a, b) => a - b);
-	const out: string[] = [];
+	// Enforce opts.maxChars in priority order first so highest-priority error/minority/newest fields are never truncated by earlier backfill,
+	// then restore document order when requested.
+	const fitted: Array<{ idx: number; line: string }> = [];
 	let used = 0;
-	for (const idx of ordered) {
+	for (const idx of picked) {
 		const line = `${clipMid(leaves[idx].path || "(root)", 54)}: ${show(leaves[idx].value)}`;
 		if (used + line.length + 1 > opts.maxChars) {
-			if (!out.length && opts.maxChars >= 36) out.push(clip(line, opts.maxChars - 1));
-			break;
+			if (!fitted.length && opts.maxChars >= 36) fitted.push({ idx, line: clip(line, opts.maxChars - 1) });
+			continue;
 		}
-		out.push(line);
+		fitted.push({ idx, line });
 		used += line.length + 1;
 	}
-	return out;
+	if (!opts.byPriority && !opts.excludeValues) fitted.sort((a, b) => a.idx - b.idx);
+	return fitted.map((f) => f.line);
 }
 
 /**

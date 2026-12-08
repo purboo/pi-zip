@@ -1,6 +1,6 @@
 // Regression & property tests for all 7 empirically verified v0.6 breakthroughs.
 import { describe, expect, test } from "bun:test";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, basename, join } from "node:path";
 import { normalizeCallArgs, selectSemanticCut, supersededIndices } from "../src/causal.ts";
@@ -8,7 +8,7 @@ import { grow, lawOf } from "../src/core.ts";
 import { burstEvictRate, cacheQuantumOf, detectQuantum, extractPriceRatio, lawPrices, loadStats, priceRatioOf, record } from "../src/learn.ts";
 import { clipMid, handleFor, makePlaceholder, PH_MAX_CHARS } from "../src/placeholder.ts";
 import { buildBlocks, lawTerms, plan, planContext, quantumFloor, selectPlan, toolCallIndex } from "../src/plan.ts";
-import { extractRegexDnfTrigrams, grepMatcher, searchOutputs } from "../src/recall.ts";
+import { extractRegexDnfTrigrams, grepMatcher, registerRecallTool, resolveHandlesInBranch, searchOutputs } from "../src/recall.ts";
 import { buildCut, parseSummary, skeleton } from "../src/summary.ts";
 import { clip, safeSlice } from "../src/util.ts";
 
@@ -358,6 +358,125 @@ describe("v0.6 P5 & P6: summary narrative unstarvation, usage-derived true kappa
 		} finally {
 			rmSync(path, { force: true });
 			rmSync(walDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v0.6.1 polish: Shannon-surprisal flat JSON array dedup + /fork parentSession recall fallback", () => {
+	test("flat JSON arrays deduplicate repeated low-entropy fields, surface rare minority values, and never clip the newest record", () => {
+		const agents = Array.from({ length: 21 }, (_, i) => ({
+			name: i === 20 ? "worker-k3" : i === 7 ? "owed-reviewer" : `agent-role-${i}`,
+			description: `Autonomous specialist #${i} for parallel research and verification runs`,
+			model: i === 20 ? "prov-c/model-ultra" : i % 3 === 0 ? "prov-a/model-one" : i % 3 === 1 ? "prov-b/model-two" : "prov-d/model-three",
+			source: i === 7 ? "package" : "user",
+		}));
+		const ph = makePlaceholder(JSON.stringify(agents), "subagents", '{"action":"agents"}', handleFor("a_flat"), 8)!;
+		expect(ph.length).toBeLessThanOrEqual(PH_MAX_CHARS);
+		// Rare minority enum value ("package") surfaces; majority ("user") appears at most ONCE (zero tail spam)
+		expect(ph).toContain('[7].source: "package"');
+		expect((ph.match(/\.source: "user"/g) ?? []).length).toBeLessThanOrEqual(1);
+		// Repeated model strings appear at most ONCE each
+		expect((ph.match(/prov-a\/model-one/g) ?? []).length).toBeLessThanOrEqual(1);
+		expect((ph.match(/prov-b\/model-two/g) ?? []).length).toBeLessThanOrEqual(1);
+		// Newest item [20] is NEVER dropped when maxChars trims lower-priority backfill
+		expect(ph).toContain('[20].name: "worker-k3"');
+		expect(ph).toContain('[20].model: "prov-c/model-ultra"');
+		// High-cardinality unique names fill the budget instead of repeated constants
+		expect((ph.match(/\.name: "/g) ?? []).length).toBeGreaterThanOrEqual(10);
+
+		// Anti-overfit rename test: opaque keys preserve identical structural deduplication
+		const renamed = agents.map((a) => ({ zz_n: a.name, zz_d: a.description, zz_m: a.model, zz_s: a.source }));
+		const phR = makePlaceholder(JSON.stringify(renamed), "opaque_tool", "list", handleFor("a_flat_r"), 8)!;
+		expect(phR.length).toBeLessThanOrEqual(PH_MAX_CHARS);
+		expect(phR).toContain('[7].zz_s: "package"');
+		expect((phR.match(/\.zz_s: "user"/g) ?? []).length).toBeLessThanOrEqual(1);
+		expect(phR).toContain('[20].zz_n: "worker-k3"');
+	});
+
+	test("resolveHandlesInBranch and zip_recall fall back cleanly across /fork parentSession chains (multi-hop, cycle-safe, non-session safe)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-zip-fork-"));
+		try {
+			const gpFile = join(dir, "grandparent.jsonl");
+			const pFile = join(dir, "parent.jsonl");
+			const cFile = join(dir, "child.jsonl");
+			const cycA = join(dir, "cycA.jsonl");
+			const cycB = join(dir, "cycB.jsonl");
+			const badFile = join(dir, "not-a-session.jsonl");
+
+			const gpBody = "GRANDPARENT_EXACT_BYTES\nline2\n🚀 UTF-16 safe";
+			const pBody = "PARENT_EXACT_BYTES\nsecond line";
+			const altOrderBody = "ALT_KEY_ORDER_EXACT_BYTES";
+			const hGp = handleFor("gp_res1");
+			const hP = handleFor("p_res1");
+			const hAlt = handleFor("p_alt1");
+
+			// Grandparent has gp_res1 + its assistant toolCall
+			writeFileSync(gpFile, [
+				JSON.stringify({ type: "session", version: 3, id: "gp", timestamp: "2026-12-01T00:00:00Z", cwd: dir }),
+				JSON.stringify({ type: "message", id: "gp_call1", parentId: null, timestamp: "2026-12-01T00:00:01Z", message: { role: "assistant", content: [{ type: "toolCall", id: "tc_gp", name: "read", arguments: { path: "/repo/gp.md" } }] } }),
+				JSON.stringify({ type: "message", id: "gp_res1", parentId: "gp_call1", timestamp: "2026-12-01T00:00:02Z", message: { role: "toolResult", toolCallId: "tc_gp", toolName: "read", content: [{ type: "text", text: gpBody }] } }),
+			].join("\n") + "\n");
+
+			// Parent points to grandparent (relative path!), contains p_res1 and a differently key-ordered entry p_alt1
+			writeFileSync(pFile, [
+				JSON.stringify({ type: "session", version: 3, id: "p", timestamp: "2026-12-03T00:00:00Z", cwd: dir, parentSession: "grandparent.jsonl" }),
+				JSON.stringify({ type: "message", id: "p_call1", parentId: null, timestamp: "2026-12-03T00:00:01Z", message: { role: "assistant", content: [{ type: "toolCall", id: "tc_p", name: "bash", arguments: { command: "git status" } }] } }),
+				JSON.stringify({ type: "message", id: "p_res1", parentId: "p_call1", timestamp: "2026-12-03T00:00:02Z", message: { role: "toolResult", toolCallId: "tc_p", toolName: "bash", content: [{ type: "text", text: pBody }] } }),
+				JSON.stringify({ id: "p_alt1", type: "message", parentId: "p_res1", timestamp: "2026-12-03T00:00:03Z", message: { role: "toolResult", toolCallId: "tc_missing", toolName: "read", content: [{ type: "text", text: altOrderBody }] } }),
+			].join("\n") + "\n");
+
+			// Direct resolveHandlesInBranch on empty child branch walks parent -> grandparent
+			const res = resolveHandlesInBranch([], [hP, hGp, hAlt, "missing000"], pFile, cFile);
+			expect(res.items[0].text).toBe(pBody);
+			expect(res.items[0].label).toBe("bash git status");
+			expect(res.entryIds[0]).toBe("p_res1");
+			expect(res.items[1].text).toBe(gpBody);
+			expect(res.items[1].label).toBe("read /repo/gp.md");
+			expect(res.entryIds[1]).toBe("gp_res1");
+			expect(res.items[2].text).toBe(altOrderBody);
+			expect(res.items[3].text).toBeNull();
+
+			// End-to-end through registerRecallTool execute()
+			let toolDef: any;
+			const recalled: string[][] = [];
+			registerRecallTool({ registerTool: (t: any) => (toolDef = t) } as any, { onRecall: (hs) => recalled.push(hs) });
+			const ctx = {
+				sessionManager: {
+					getBranch: () => [],
+					getHeader: () => ({ type: "session", version: 3, id: "child", timestamp: "2026-12-06T00:00:00Z", cwd: dir, parentSession: pFile }),
+					getSessionFile: () => cFile,
+				},
+			};
+			const execOut = await toolDef.execute("id1", { handles: [hP, hGp] }, undefined, undefined, ctx);
+			expect(execOut.isError).toBe(false);
+			expect(execOut.details.resolved).toBe(2);
+			expect(execOut.details.missing).toBe(0);
+			expect(execOut.content[0].text).toContain(pBody);
+			expect(execOut.content[0].text).toContain("bash git status");
+			expect(execOut.content[0].text).toContain(gpBody);
+			expect(execOut.content[0].text).toContain("read /repo/gp.md");
+			expect(recalled[0]).toEqual([hP, hGp]);
+
+			// Cycle guard (A <-> B) terminates cleanly without throwing
+			writeFileSync(cycA, JSON.stringify({ type: "session", id: "a", parentSession: cycB }) + "\n");
+			writeFileSync(cycB, JSON.stringify({ type: "session", id: "b", parentSession: cycA }) + "\n");
+			expect(resolveHandlesInBranch([], ["nope000000"], cycA, cFile).items[0].text).toBeNull();
+
+			// Non-session file guard: refuses to scan files whose header is not type==="session"
+			writeFileSync(badFile, JSON.stringify({ type: "message", id: "p_res1", message: { role: "toolResult", toolName: "read", content: [{ type: "text", text: "SECRET" }] } }) + "\n");
+			expect(resolveHandlesInBranch([], [hP], badFile, cFile).items[0].text).toBeNull();
+
+			// Missing parent file: fails silently (A3)
+			expect(resolveHandlesInBranch([], [hP], join(dir, "does-not-exist.jsonl"), cFile).items[0].text).toBeNull();
+
+			// Fast path: when handle is already in branch, parentSession is never needed
+			const localBranch = [
+				{ type: "message", id: "loc1", message: { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "text", text: "LOCAL_WIN" }] } },
+			];
+			const fast = resolveHandlesInBranch(localBranch, [handleFor("loc1")], join(dir, "does-not-exist.jsonl"), cFile);
+			expect(fast.items[0].text).toBe("LOCAL_WIN");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 });
