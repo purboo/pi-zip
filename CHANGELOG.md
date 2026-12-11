@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.0
+
+- **Room-Pressure S2 Hysteresis (`plan.ts`, `core.ts`)**: Eliminates ceiling-hugging cache thrashing under sustained
+  high-volume tool streams (e.g. rotating logs, repeated test/build runs near `compactionRoom`). When the unedited
+  context has already reached Pi's compaction room (`real(ctxEst) >= room`) and a forced rewrite is unavoidable,
+  previous-turn outputs cleanly refreshed by an identical non-error call of the same tool (`sup.s2`,
+  `b.userTurn < userTurns`) join the Tier-0 fold batch as byte-lossless `zip_recall` placeholders—clearing real
+  headroom in one shot instead of breaking the prefix cache on every turn. Below `compactionRoom`, the 2-turn
+  protection window (`PW`), automatic-cache observability head (`MH`), `MP` monotonicity, and all `I1`–`I6`
+  invariants remain untouched.
+- **North-Star Live Arena Verified (`bench/arena/`)**: On the 4-task Extreme High-Pressure suite against
+  `billion-context@0.1.219`, `pi-zip@0.7.0` cuts room-constrained task costs by **11.8%–20.1%** (`extreme-1` `-20.1%`,
+  `extreme-2` `-18.8%`, `extreme-3` `-11.8%`) while holding **100.0% quality** (vs `86.5%`), surpassing
+  `billion-context` on CPQ (`$1.046` vs `$1.152`), paired geometric-mean cost (`0.906x`), wire cache hit rate
+  (`68.7%` vs `66.4%`), and median speed (`129s` vs `207s`).
+
 ## 0.6.1
 
 - **`/fork` parent-session recall fallback (`recall.ts`, `run.ts`)**: When `zip_recall` or file-recall misses a handle

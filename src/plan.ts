@@ -1069,6 +1069,12 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 	const sup = supersededIndices(blocks, calls);
 	const supersededAll = new Set<number>(staleIdx);
 	for (const idx of sup.s1) if (blocks[idx]?.age >= STALE_READ_COOL) staleIdx.add(idx);
+	// Room-pressure S2 hysteresis: when the unedited context has already reached Pi's compaction room,
+	// include previous-turn exact-refresh superseded outputs (S2) in the forced rewrite so a single fold
+	// clears real headroom instead of hugging the room ceiling and breaking cache every turn.
+	if (room !== null && real(ctxEst) >= room) {
+		for (const idx of sup.s2) if (blocks[idx] && blocks[idx].userTurn < userTurns) staleIdx.add(idx);
+	}
 	for (const idx of sup.all) supersededAll.add(idx);
 	const candMap = new Map<number, FoldCand>();
 	const materialize = (fc: FoldCand): FoldTarget | null => {

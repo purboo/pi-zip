@@ -79,6 +79,7 @@ export function checkEdits(blocks: Block[], userTurns: number, folds: FoldTarget
 	const stale = staleReadIndices(blocks, calls, cwd);
 	const sup = supersededIndices(blocks, calls);
 	for (const idx of sup.s1) if (blocks[idx]?.age >= STALE_READ_COOL) stale.add(idx);
+	for (const idx of sup.s2) if (blocks[idx] && blocks[idx].userTurn < userTurns) stale.add(idx);
 	return validateEdits(blocks, { folds: new Map(live.map((t) => [byId.get(t.entryId)!.idx, t.ph])), recover: new Map(live.map((t) => [byId.get(t.entryId)!.idx, t.recover])), stale, cut: cutBlock ? cutBlock.idx : null }, userTurns);
 }
 
