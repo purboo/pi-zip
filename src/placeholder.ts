@@ -79,8 +79,8 @@ interface SubmodCand {
 	feats: number[];
 }
 
-/** Collect up to maxCands candidates from text using structural salience + Golden-Ratio Kronecker full-doc fill. */
-function collectLineCands(text: string, maxCands = 128, leafIdx = 0, lineClip = 160): SubmodCand[] {
+/** Collect up to maxCands candidates from text using structural salience + Tishby observed-Y + Golden-Ratio Kronecker full-doc fill. */
+function collectLineCands(text: string, maxCands = 128, leafIdx = 0, lineClip = 160, downstreamTokens?: ReadonlySet<string>): SubmodCand[] {
 	const lines = text.split("\n");
 	const L = lines.length;
 	if (!L) return [];
@@ -110,6 +110,20 @@ function collectLineCands(text: string, maxCands = 128, leafIdx = 0, lineClip = 
 		tplLast.set(t, i);
 	}
 
+	const dsList = downstreamTokens && downstreamTokens.size ? [...downstreamTokens].slice(0, 48) : null;
+	const dsHits = (s: string): number => {
+		if (!dsList) return 0;
+		const low = s.toLowerCase();
+		let h = 0;
+		for (let k = 0; k < dsList.length; k++) {
+			if (low.includes(dsList[k])) {
+				h++;
+				if (h >= 3) break;
+			}
+		}
+		return h;
+	};
+
 	const cands: SubmodCand[] = [];
 	const seenNo = new Set<number>();
 	const pushIdx = (i: number) => {
@@ -129,6 +143,7 @@ function collectLineCands(text: string, maxCands = 128, leafIdx = 0, lineClip = 
 		const why: KeyLine["why"] = isFirst ? "first" : isLast ? "last" : isErr ? "error" : "id";
 		let rel = isFirst ? 2.5 : isLast ? 3.0 : isFatal ? 4.8 : isErr ? 2.6 : isHead ? 2.2 : isId ? 2.0 : 0.7;
 		if (cnt >= 3 && i === tplLast.get(t)) rel += 0.3;
+		if (dsList) rel += 0.9 * dsHits(s);
 		const dup = cnt >= 3 && i === tplFirst.get(t) ? cnt : 0;
 		const shown = clip(s, lineClip);
 		const dupLen = dup ? ` (×${dup} similar)`.length : 0;
@@ -147,6 +162,18 @@ function collectLineCands(text: string, maxCands = 128, leafIdx = 0, lineClip = 
 	} else {
 		for (let j = 0; j < 24; j++) pushIdx(fatalHits[j]);
 		for (let j = fatalHits.length - 24; j < fatalHits.length; j++) pushIdx(fatalHits[j]);
+	}
+	// Tishby Observed-Y pass: promote lines mentioning grounded identifiers from later non-tool messages
+	if (dsList) {
+		let dsAdded = 0;
+		for (const i of scanIdx) {
+			if (dsAdded >= 24 || cands.length >= maxCands) break;
+			if (dsHits(headOf(lines[i])) > 0) {
+				const before = cands.length;
+				pushIdx(i);
+				if (cands.length > before) dsAdded++;
+			}
+		}
 	}
 	// Then warnings (capped so repetitive warnings cannot crowd out headings/ids/Kronecker diversity)
 	let warnAdded = 0;
@@ -169,91 +196,104 @@ function collectLineCands(text: string, maxCands = 128, leafIdx = 0, lineClip = 
 }
 
 /**
- * O(m) Cost-Normalized Concave Feature-Coverage Greedy (CELF lazy queue, monotone submodular: F(S) = sum_u ln(1 + c_u(S)) + 2*sum rel_i).
- * Deterministic (I4), zero O(m^2) similarity matrix, beats facility location on both recall coverage and latency.
+ * Khuller-Moss-Naor (1999) Dual-Greedy O(m) Concave Feature-Coverage Packer:
+ *   F(S) = sum_u ln(1 + c_u(S)) + 2*sum rel_i
+ * Takes max(cost-ratio CELF greedy, unit-cost CELF greedy) to restore the 0.5*(1 - 1/e) worst-case approximation bound.
+ * Deterministic (I4), zero O(m^2) similarity matrix.
  */
 function packSubmodLines(cands: SubmodCand[], maxLines: number, budgetChars: number, forceEndpoints = false): SubmodCand[] {
 	const m = cands.length;
 	if (!m || maxLines <= 0 || budgetChars < 28) return [];
-	const featCnt = new Map<number, number>();
-	const used = new Uint8Array(m);
-	const sel: number[] = [];
-	let rem = budgetChars;
 
-	const take = (idx: number) => {
-		sel.push(idx);
-		used[idx] = 1;
-		rem -= cands[idx].cost;
-		const fs = cands[idx].feats;
-		for (let k = 0; k < fs.length; k++) featCnt.set(fs[k], (featCnt.get(fs[k]) ?? 0) + 1);
-	};
+	const runGreedy = (byRatio: boolean): { sel: number[]; score: number } => {
+		const featCnt = new Map<number, number>();
+		const used = new Uint8Array(m);
+		const sel: number[] = [];
+		let rem = budgetChars;
+		let score = 0;
 
-	if (forceEndpoints) {
-		const i0 = cands.findIndex((c) => c.why === "first");
-		if (i0 >= 0 && sel.length < maxLines && cands[i0].cost <= rem) take(i0);
-		const iL = cands.findIndex((c) => c.why === "last");
-		if (iL >= 0 && !used[iL] && sel.length < maxLines && cands[iL].cost <= rem) take(iL);
-	}
-	// Guarantee up to 2 highest-salience error lines (descending rel -> FATAL beats warning, earliest tie-break for A1) survive before cost-ratio greedy
-	const errOrder = Array.from({ length: m }, (_, i) => i)
-		.filter((i) => !used[i] && cands[i].why === "error")
-		.sort((a, b) => cands[b].rel - cands[a].rel || cands[a].no - cands[b].no);
-	let errKept = 0;
-	for (const i of errOrder) {
-		if (errKept >= 2 || sel.length >= maxLines) break;
-		if (cands[i].cost <= rem) {
-			take(i);
-			errKept++;
-		}
-	}
-
-	const margGain = (idx: number): number => {
-		let cov = 0;
-		const fs = cands[idx].feats;
-		for (let k = 0; k < fs.length; k++) {
-			const c = featCnt.get(fs[k]) ?? 0;
-			cov += c === 0 ? 0.6931471805599453 : Math.log(1 + 1 / (1 + c));
-		}
-		return cov + 2.0 * cands[idx].rel;
-	};
-
-	const q: Array<{ i: number; key: number; round: number }> = [];
-	for (let i = 0; i < m; i++) {
-		if (used[i]) continue;
-		q.push({ i, key: margGain(i) / cands[i].cost, round: 0 });
-	}
-	q.sort((x, y) => y.key - x.key || x.i - y.i);
-
-	let round = 0;
-	while (q.length && sel.length < maxLines && rem >= 28) {
-		const top = q.shift()!;
-		if (used[top.i] || cands[top.i].cost > rem) continue;
-		if (top.round === round) {
-			take(top.i);
-			round++;
-		} else {
-			top.key = margGain(top.i) / cands[top.i].cost;
-			top.round = round;
-			let lo = 0, hi = q.length;
-			while (lo < hi) {
-				const mid = (lo + hi) >>> 1;
-				if (q[mid].key > top.key || (q[mid].key === top.key && q[mid].i < top.i)) lo = mid + 1;
-				else hi = mid;
+		const margGain = (idx: number): number => {
+			let cov = 0;
+			const fs = cands[idx].feats;
+			for (let k = 0; k < fs.length; k++) {
+				const c = featCnt.get(fs[k]) ?? 0;
+				cov += c === 0 ? 0.6931471805599453 : Math.log(1 + 1 / (1 + c));
 			}
-			q.splice(lo, 0, top);
+			return cov + 2.0 * cands[idx].rel;
+		};
+
+		const take = (idx: number) => {
+			score += margGain(idx);
+			sel.push(idx);
+			used[idx] = 1;
+			rem -= cands[idx].cost;
+			const fs = cands[idx].feats;
+			for (let k = 0; k < fs.length; k++) featCnt.set(fs[k], (featCnt.get(fs[k]) ?? 0) + 1);
+		};
+
+		if (forceEndpoints) {
+			const i0 = cands.findIndex((c) => c.why === "first");
+			if (i0 >= 0 && sel.length < maxLines && cands[i0].cost <= rem) take(i0);
+			const iL = cands.findIndex((c) => c.why === "last");
+			if (iL >= 0 && !used[iL] && sel.length < maxLines && cands[iL].cost <= rem) take(iL);
 		}
-	}
-	return sel.map((i) => cands[i]).sort((a, b) => a.leafIdx - b.leafIdx || a.no - b.no);
+		// Guarantee up to 2 highest-salience error lines (descending rel -> FATAL beats warning, earliest tie-break for A1)
+		const errOrder = Array.from({ length: m }, (_, i) => i)
+			.filter((i) => !used[i] && cands[i].why === "error")
+			.sort((a, b) => cands[b].rel - cands[a].rel || cands[a].no - cands[b].no);
+		let errKept = 0;
+		for (const i of errOrder) {
+			if (errKept >= 2 || sel.length >= maxLines) break;
+			if (cands[i].cost <= rem) {
+				take(i);
+				errKept++;
+			}
+		}
+
+		const keyOf = (i: number) => (byRatio ? margGain(i) / cands[i].cost : margGain(i));
+		const q: Array<{ i: number; key: number; round: number }> = [];
+		for (let i = 0; i < m; i++) {
+			if (used[i]) continue;
+			q.push({ i, key: keyOf(i), round: 0 });
+		}
+		q.sort((x, y) => y.key - x.key || x.i - y.i);
+
+		let round = 0;
+		while (q.length && sel.length < maxLines && rem >= 28) {
+			const top = q.shift()!;
+			if (used[top.i] || cands[top.i].cost > rem) continue;
+			if (top.round === round) {
+				take(top.i);
+				round++;
+			} else {
+				top.key = keyOf(top.i);
+				top.round = round;
+				let lo = 0, hi = q.length;
+				while (lo < hi) {
+					const mid = (lo + hi) >>> 1;
+					if (q[mid].key > top.key || (q[mid].key === top.key && q[mid].i < top.i)) lo = mid + 1;
+					else hi = mid;
+				}
+				q.splice(lo, 0, top);
+			}
+		}
+		return { sel, score };
+	};
+
+	const ratioRes = runGreedy(true);
+	const unitRes = runGreedy(false);
+	const best = unitRes.score > ratioRes.score + 1e-9 ? unitRes.sel : ratioRes.sel;
+	return best.map((i) => cands[i]).sort((a, b) => a.leafIdx - b.leafIdx || a.no - b.no);
 }
 
 /**
  * Deterministic key lines with template-normalized deduplication, Golden-Ratio Kronecker full-doc candidate fill, and O(m)
- * cost-normalized concave feature-coverage packing. Collapses spam templates (count >= 3) into first+last with `(×N similar)`.
+ * Khuller-Moss-Naor dual-greedy concave feature-coverage packing. Collapses spam templates (count >= 3) into first+last with `(×N similar)`.
  */
-export function pickKeyLines(text: string, keep = 8, budgetChars = 10_000): Array<KeyLine & { dup?: number }> {
+export function pickKeyLines(text: string, keep = 8, budgetChars = 10_000, downstreamTokens?: ReadonlySet<string>): Array<KeyLine & { dup?: number }> {
 	const lines = text.split("\n");
 	if (keep <= 0 || !lines.length) return [];
-	const cands = collectLineCands(text, 128, 0, 160);
+	const cands = collectLineCands(text, 128, 0, 160, downstreamTokens);
 	const picked = packSubmodLines(cands, keep, budgetChars, true);
 	return picked.map((c) => ({ no: c.no, text: c.text, why: c.why, ...(c.dup ? { dup: c.dup } : {}) }));
 }
@@ -542,6 +582,7 @@ export interface PlaceholderMeta {
 	isError?: boolean;
 	noRecall?: boolean;
 	file?: FileRecall;
+	downstreamTokens?: ReadonlySet<string>;
 }
 
 const countNewlines = (s: string): number => {
@@ -885,7 +926,7 @@ export function makePlaceholder(text: string, tool: string, args: string, handle
 				const packBudget = Math.max(40, bodyBudget - hdrReserve);
 				const perLeafCands = Math.max(48, Math.floor(128 / chosen.length));
 				const allCands: SubmodCand[] = [];
-				for (let li = 0; li < chosen.length; li++) allCands.push(...collectLineCands(normTexts[li], perLeafCands, li, 160));
+				for (let li = 0; li < chosen.length; li++) allCands.push(...collectLineCands(normTexts[li], perLeafCands, li, 160, meta.downstreamTokens));
 				const packed = packSubmodLines(allCands, maxPackLines, packBudget, false);
 				rawBodyLines = [...metaLines];
 				let curLeaf = -1;
@@ -922,7 +963,7 @@ export function makePlaceholder(text: string, tool: string, args: string, handle
 						bodyBudget -= tocLine.length + 1;
 					}
 					const pathTag = `.${clipMid(trInfo.dominant.key, 36)} (${normTxt.split("\n").length}L, truncated):`;
-					const packed = packSubmodLines(collectLineCands(normTxt, 128, 0, 160), maxPackLines, Math.max(40, bodyBudget - pathTag.length - 1), false);
+					const packed = packSubmodLines(collectLineCands(normTxt, 128, 0, 160, meta.downstreamTokens), maxPackLines, Math.max(40, bodyBudget - pathTag.length - 1), false);
 					rawBodyLines = [...metaLines, pathTag, ...packed.map((k) => `${k.no}: ${clip(k.text, 160)}${k.dup ? ` (×${k.dup} similar)` : ""}`)];
 				} else {
 					intro = `key fields kept (JSON; path: value, long strings show their end; up to ${keep}):`;
@@ -940,7 +981,7 @@ export function makePlaceholder(text: string, tool: string, args: string, handle
 			tocLine = tocRaw;
 			bodyBudget -= tocLine.length + 1;
 		}
-		const keys = pickKeyLines(text, maxPackLines, bodyBudget);
+		const keys = pickKeyLines(text, maxPackLines, bodyBudget, meta.downstreamTokens);
 		if (!keys.length) intro = "";
 		rawBodyLines = keys.map((k) => `${k.no}: ${clip(k.text, 160)}${k.dup ? ` (×${k.dup} similar)` : ""}`);
 	}
@@ -975,10 +1016,10 @@ export function keyTexts(text: string, keep = 8): string[] {
 }
 
 /** Placeholder for a toolResult block (null for image results, entries without an id, or short outputs). */
-export function makePlaceholderFor(b: Block, calls: Calls, keep = 8, noRecall = false, file?: FileRecall): string | null {
+export function makePlaceholderFor(b: Block, calls: Calls, keep = 8, noRecall = false, file?: FileRecall, downstreamTokens?: ReadonlySet<string>): string | null {
 	const content = b.msg.content;
 	if (Array.isArray(content) && content.some((c: Any) => c?.type !== "text")) return null;
 	if (!b.entryId) return null;
 	const call = calls.get(b.msg.toolCallId);
-	return makePlaceholder(textOf(content), call?.name ?? b.msg.toolName ?? "tool", call ? shortArgs(call.args) : "", handleFor(b.entryId), keep, { at: blockTime(b), turn: b.userTurn, isError: !!b.msg.isError, noRecall, file });
+	return makePlaceholder(textOf(content), call?.name ?? b.msg.toolName ?? "tool", call ? shortArgs(call.args) : "", handleFor(b.entryId), keep, { at: blockTime(b), turn: b.userTurn, isError: !!b.msg.isError, noRecall, file, downstreamTokens });
 }

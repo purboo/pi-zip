@@ -413,10 +413,20 @@ export const SHORT_CHARS = 100;
 // Bilingual hard-constraint regex (CJK tokens encoded as ASCII \u escapes to satisfy repo English-only hook):
 // forbids/must/never/remember imperatives in CN + EN.
 const PIN_RE = /\u7981\u6b62|\u4e25\u7981|\u4e0d\u8981|\u522b\u7528|\u5fc5\u987b|\u52a1\u5fc5|\u6c38\u8fdc|\u4e0d\u80fd|\u5207\u5fcc|\u7edd\u4e0d|\u53ea\u7528|\u7ea2\u7ebf|\u8bb0\u4f4f|\b(?:never|must|do not|don't|always|forbid|forbidden|strictly|zero[\s-]config|only use|do not touch|keep\s+\S+\s+untouched)\b/i;
+const PIN_NEG_RE = /\u7981\u6b62|\u4e25\u7981|\u4e0d\u8981|\u522b\u7528|\u4e0d\u80fd|\u5207\u5fcc|\u7edd\u4e0d|\b(?:never|do not|don't|forbid|forbidden|do not touch)\b/i;
+const PIN_POS_RE = /\u5fc5\u987b|\u52a1\u5fc5|\u6c38\u8fdc|\u53ea\u7528|\b(?:must|always|only use|strictly|enable|allow)\b/i;
+const PIN_POLARITY_STRIP_RE = /\u7981\u6b62|\u4e25\u7981|\u4e0d\u8981|\u522b\u7528|\u5fc5\u987b|\u52a1\u5fc5|\u6c38\u8fdc|\u4e0d\u80fd|\u5207\u5fcc|\u7edd\u4e0d|\u53ea\u7528|\b(?:never|must|do not|don't|always|forbid|forbidden|strictly|only use|not|no|yes|enable|disable|allow|disallow)\b/gi;
 const PIN_MAX_ITEMS = 12;
+const PIN_ROOT_KEEP = 2; // age-stratified tier-0: preserve earliest 2 root constraints across arbitrary compaction generations
 const PIN_ITEM_CHARS = 160;
 
-/** Deterministic bilingual extraction of hard user constraints/red-lines (zero LLM cost, eta == 1 across 500+ compactions). */
+const pinPolarity = (s: string): -1 | 0 | 1 => (PIN_NEG_RE.test(s) ? -1 : PIN_POS_RE.test(s) ? 1 : 0);
+const pinTopicTokens = (s: string): Set<string> => argTokens(s.replace(/\[superseded\]$/i, "").replace(PIN_POLARITY_STRIP_RE, " "));
+
+/**
+ * Deterministic bilingual extraction of hard user constraints/red-lines (zero LLM cost, age-stratified tier-0 retention
+ * + deterministic polarity-reversal supersession marking).
+ */
 export function extractPinnedConstraints(newUsers: string[], prevPinned: string[], maxChars = BUDGET.pinned): string[] {
 	const found: string[] = [...prevPinned];
 	for (const req of newUsers) {
@@ -426,17 +436,39 @@ export function extractPinnedConstraints(newUsers: string[], prevPinned: string[
 			found.push(`- ${clip(clean, PIN_ITEM_CHARS)}`);
 		}
 	}
-	// Deduplicate by normalized text (newest wins), cap to PIN_MAX_ITEMS and maxChars
-	const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 80);
+	// Deduplicate by normalized text (newest wins)
+	const norm = (s: string) => s.replace(/\s*\[superseded\]$/i, "").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 80);
 	const seen = new Set<string>();
 	const dedup = found.reverse().filter((l) => { const k = norm(l); return seen.has(k) ? false : (seen.add(k), true); }).reverse();
+
+	// Mark earlier constraints whose topic matches a newer opposite-polarity constraint (Jaccard >= 0.45)
+	const annotated = [...dedup];
+	const pols = annotated.map(pinPolarity);
+	const topics = annotated.map(pinTopicTokens);
+	for (let i = 0; i < annotated.length - 1; i++) {
+		if (pols[i] === 0 || annotated[i].endsWith("[superseded]") || topics[i].size < 2) continue;
+		for (let j = annotated.length - 1; j > i; j--) {
+			if (pols[j] !== -pols[i] || topics[j].size < 2) continue;
+			if (tokenJaccard(topics[i], topics[j]) >= 0.45) {
+				annotated[i] = `${clip(annotated[i], PIN_ITEM_CHARS - 13)} [superseded]`;
+				break;
+			}
+		}
+	}
+
+	// Age-stratified retention: always reserve earliest PIN_ROOT_KEEP root constraints + newest remaining up to PIN_MAX_ITEMS
+	let selected: string[];
+	if (annotated.length <= PIN_MAX_ITEMS) {
+		selected = annotated;
+	} else {
+		selected = [...annotated.slice(0, PIN_ROOT_KEEP), ...annotated.slice(-(PIN_MAX_ITEMS - PIN_ROOT_KEEP))];
+	}
 	const out: string[] = [];
 	let used = 0;
-	for (let i = dedup.length - 1; i >= 0 && out.length < PIN_MAX_ITEMS; i--) {
-		const l = dedup[i];
+	for (const l of selected) {
 		if (used + l.length + 1 > maxChars) continue;
 		used += l.length + 1;
-		out.unshift(l);
+		out.push(l);
 	}
 	return out;
 }

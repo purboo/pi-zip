@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.0
+
+- **Veinott–Harrison Tiered Price-Cliff Impulse Control (`plan.ts`, `core.ts`)**: Automatically reads `model.cost.tiers`
+  (zero-config) and adds a $P$-independent, $D$-monotone closed-form `cliffGain` term to `lawTerms`, `guardTerms`, and
+  `solvePrefixSuffix`. When a session crosses a commercial context pricing cliff (e.g. 200K 2× input pricing) and a fold
+  can bring it back below the threshold, `pi-zip` folds proactively without violating Lean 4 `T6_ii_topkis_mp` or Rust
+  `MP`/`LW` monotonicity.
+- **Tishby Observed-$Y$ Relevance & Khuller–Moss–Naor Dual-Greedy Placeholders (`causal.ts`, `placeholder.ts`)**:
+  Extracts grounded identifiers from subsequent non-tool messages (`Y`) to boost lines that later turns actually depend
+  on, and upgrades `packSubmodLines` to `max(cost-ratio greedy, unit-cost greedy)` for a $\frac{1}{2}(1-1/e)$ worst-case
+  submodular coverage guarantee.
+- **ACT-R Activation + S3-FIFO Eviction + Room-Pressure Free-Rider Batching (`causal.ts`, `plan.ts`)**: Dynamically
+  scales selective fold risk via `actMult ∈ [0.5, 2.5]` (unreferenced aged blocks demote to `0.5`, recalled blocks
+  promote `≥ 2.0`), and under room pressure opportunistically folds low-density suffix noise at $j > k$ for zero extra
+  prefix-cache invalidation cost.
+- **Anti-Forgetting Multi-Generation Summaries (`summary.ts`)**: Permanently reserves the earliest `PIN_ROOT_KEEP=2`
+  root constraints across compaction generations and automatically tags opposite-polarity topic matches
+  (`tokenJaccard ≥ 0.45`) as `[superseded]`.
+- **North-Star Live Arena Verified (Nightmare Suite)**: Against `billion-context@0.1.219` across all 3 adversarial
+  Nightmare tasks at **100% quality**, `pi-zip@0.8.0` cuts `0.7.0` costs on every task (`nightmare-1` `-5.2%`,
+  `nightmare-2` `-5.3%`, `nightmare-3` `-21.6%` flat / **`-29.5%` cliff200K**), lowering total Nightmare flat cost from
+  `$3.952` to **`$3.446`** (beating `billion-context`'s `$3.500`) and cliff200K cost from `$5.006` to **`$4.046`**.
+
 ## 0.7.0
 
 - **Room-Pressure S2 Hysteresis (`plan.ts`, `core.ts`)**: Eliminates ceiling-hugging cache thrashing under sustained

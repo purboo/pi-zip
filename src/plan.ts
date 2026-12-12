@@ -1,5 +1,5 @@
 // Pure planning: session projection -> which outputs to fold, whether to summarise, where to cut (F5-F10).
-import { selectSemanticCut, supersededIndices } from "./causal.ts";
+import { computeBlockRelevance, selectSemanticCut, supersededIndices } from "./causal.ts";
 import { classifyRecoverability, type Recover } from "./classify.ts";
 import { handleFor, makePlaceholderFor, pickKeyLines, RECALL_TOOL, shortArgs } from "./placeholder.ts";
 import { createHash } from "node:crypto";
@@ -133,9 +133,75 @@ export function hazardIntegral(D: number, g: number, h = 0): number {
 	return (gg / (hh * hh)) * (u + Math.expm1(-u));
 }
 
+/** One all-units pricing cliff from `model.cost.tiers` (normalized multipliers relative to base-tier rates). */
+export interface PriceTier {
+	above: number; // prompt tokens above which the higher tier applies (e.g. 200_000)
+	mr: number; // cacheRead rate multiplier (>= 1)
+	mw: number; // input / cacheWrite rate multiplier (>= 1)
+	mo: number; // output rate multiplier (>= 1)
+}
+
+/** Extract real step-up pricing cliffs from a pi-ai model's `cost.tiers` (zero-config; undefined when flat). */
+export function extractModelTiers(model: Any): PriceTier[] | undefined {
+	const cost = model?.cost;
+	const raw = cost?.tiers;
+	if (!cost || !Array.isArray(raw) || !raw.length) return undefined;
+	const baseIn = Number(cost.input) || 0;
+	if (!(baseIn > 0)) return undefined;
+	const baseCr = Number(cost.cacheRead) > 0 ? Number(cost.cacheRead) : baseIn;
+	const baseCw = Number(cost.cacheWrite) > 0 ? Number(cost.cacheWrite) : baseIn;
+	const baseOut = Number(cost.output) > 0 ? Number(cost.output) : baseIn;
+	const tiers: PriceTier[] = [];
+	for (const t of raw) {
+		const above = Number(t?.inputTokensAbove);
+		if (!(above > 0)) continue;
+		const tIn = Number(t?.input) > 0 ? Number(t.input) : baseIn;
+		const tCr = Number(t?.cacheRead) > 0 ? Number(t.cacheRead) : tIn;
+		const tCw = Number(t?.cacheWrite) > 0 ? Number(t.cacheWrite) : tIn;
+		const tOut = Number(t?.output) > 0 ? Number(t.output) : baseOut;
+		const mr = Math.max(1, tCr / baseCr);
+		const mw = Math.max(1, Math.max(tIn / baseIn, tCw / baseCw));
+		const mo = Math.max(1, tOut / baseOut);
+		if (mr > 1.05 || mw > 1.05 || mo > 1.05) tiers.push({ above, mr, mw, mo });
+	}
+	if (!tiers.length) return undefined;
+	tiers.sort((a, b) => a.above - b.above);
+	return tiers;
+}
+
+/**
+ * Veinott (1966) / Harrison-Sellke-Taylor (1983) P-independent closed-form cliff savings G_cliff(A, B):
+ * When an edit pulls real context from B > C down to A <= C across an all-units pricing cliff C,
+ * the folded path avoids the higher tier's extra rent for n = max(1, floor((C - A) / g)) requests.
+ * Strictly P-free and nondecreasing in D = B - A -> preserves Lean 4 T6_ii_topkis_mp unconditionally.
+ */
+export function cliffGain(tiers: readonly PriceTier[] | undefined, B: number, A: number, pr: Prices, g: number, h = 0): number {
+	if (!tiers?.length || !(A < B)) return 0;
+	const gg = Math.max(g, 1);
+	const hh = Number.isFinite(h) && h > 0 ? Math.min(h, HAZARD_CAP) : 0;
+	let total = 0;
+	for (let ti = 0; ti < tiers.length; ti++) {
+		const { above: C, mr, mw } = tiers[ti];
+		if (!(B > C && A <= C)) continue;
+		const n = Math.max(1, Math.min(64, Math.floor((C - A) / gg)));
+		const dMr = Math.max(0, mr - 1);
+		const dMw = Math.max(0, mw - 1);
+		if (dMr === 0 && dMw === 0) continue;
+		if (hh === 0) {
+			total += dMr * pr.r * (n * B + (gg * n * (n - 1)) / 2) + dMw * pr.w * gg * n;
+		} else {
+			for (let k = 0; k < n; k++) {
+				const disc = Math.exp(-hh * k);
+				total += disc * (dMr * pr.r * (B + gg * k) + dMw * pr.w * gg);
+			}
+		}
+	}
+	return total;
+}
+
 /** What the law knows at a decision: prices (the class ratios; the explicit ones while the class is not learned yet), growth per
  *  request g (real tokens), P(the cache is warm), optional finite-horizon hazard rate h (default 0). P enters the planner here and nowhere else. */
-export interface Law { pr: Prices; g: number; pWarm: number; h?: number; burstQ0?: number; quantum?: { q: number; tailOff: number } }
+export interface Law { pr: Prices; g: number; pWarm: number; h?: number; burstQ0?: number; quantum?: { q: number; tailOff: number }; tiers?: readonly PriceTier[] }
 export interface LawTerms { ok: boolean; B: number; A: number; T: number; P: number; K: number; eta: number; phi: number; Tsuf?: number; rent?: number; keep?: number; h?: number }
 
 /** Lean 4 T6_iii_quantum_floor: conservative lower bound U_q <= U accounting for provider KV-cache block quantum q or modal tail offset. */
@@ -147,12 +213,12 @@ export function quantumFloor(U: number, quantum?: { q: number; tailOff: number }
 }
 
 /**
- * The round-5 law (verdict section 8) + Lean 4 T2_vii_hazard_exact finite-horizon kernel + active-burst competing risks:
- *   Phi = [ r_eff * psi(D, g, h) + eta D ] / K >= 1,   D = B - A,   K = (w - r) (P min(T, A) - (1 - P) D) + call
+ * The round-5 law (verdict section 8) + Lean 4 T2_vii_hazard_exact finite-horizon kernel + active-burst competing risks + Veinott cliff gain:
+ *   Phi = [ r_eff * psi(D, g, h) + eta D + G_cliff(A, B) ] / K >= 1,   D = B - A,   K = (w - r) (P min(T, A) - (1 - P) D) + call
  *   r_eff = r + q0 * (w - r)  when active-burst eviction storm q0 >= 0.10 (else r).
- * At h = 0 and q0 = 0, psi(D, g, 0) = D^2 / (2g) and r_eff = r identically.
+ * At h = 0, q0 = 0 and flat pricing (no tiers), psi(D, g, 0) = D^2 / (2g), r_eff = r and G_cliff = 0 identically.
  */
-export function lawTerms(B: number, A: number, P: number, room: number | null, pr: Prices | null, g: number, call = 0, T = A, keep = PI_KEEP_RECENT, h = 0, burstQ0 = 0): LawTerms {
+export function lawTerms(B: number, A: number, P: number, room: number | null, pr: Prices | null, g: number, call = 0, T = A, keep = PI_KEEP_RECENT, h = 0, burstQ0 = 0, tiers?: readonly PriceTier[]): LawTerms {
 	const hh = Number.isFinite(h) && h > 0 ? Math.min(h, HAZARD_CAP) : 0;
 	const q0 = Number.isFinite(burstQ0) && burstQ0 >= 0.10 ? Math.min(burstQ0, 0.5) : 0;
 	const t: LawTerms = { ok: false, B, A, T, P, K: NaN, eta: 0, phi: NaN, ...(hh > 0 ? { h: hh } : {}) };
@@ -165,15 +231,15 @@ export function lawTerms(B: number, A: number, P: number, room: number | null, p
 		eta = X > S ? (w * X + out * S + (w - r) * (B - X + S)) / (X - S) : 0;
 	}
 	const rEff = q0 > 0 ? r + q0 * Math.max(0, w - r) : r;
-	const gain = rEff * hazardIntegral(D, g, hh) + eta * D;
+	const gain = rEff * hazardIntegral(D, g, hh) + eta * D + cliffGain(tiers, B, A, pr, g, hh);
 	return { ...t, ok: K <= 0 || gain >= K, K, eta, phi: K > 0 ? gain / K : Infinity };
 }
 
 /** G_{1/10}: accumulated rent buys the rewrite, or the plain law buys it once a tenth is paid.
  * Prices are input units here; rent and D are tokens, so multiplying by r converts their rent to the same units. */
-export function guardTerms(B: number, A: number, P: number, room: number | null, pr: Prices, g: number, rent: number, keep = PI_KEEP_RECENT, h = 0, T = A, burstQ0 = 0): LawTerms {
-	const t = lawTerms(B, A, P, room, pr, g, 0, T, keep, h, burstQ0), D = B - A;
-	const effective = t.K - t.eta * D, paid = pr.r * (rent + D);
+export function guardTerms(B: number, A: number, P: number, room: number | null, pr: Prices, g: number, rent: number, keep = PI_KEEP_RECENT, h = 0, T = A, burstQ0 = 0, tiers?: readonly PriceTier[]): LawTerms {
+	const t = lawTerms(B, A, P, room, pr, g, 0, T, keep, h, burstQ0, tiers), D = B - A;
+	const effective = t.K - t.eta * D - cliffGain(tiers, B, A, pr, g, h), paid = pr.r * (rent + D);
 	return { ...t, ok: D > 0 && (effective <= 0 || paid >= effective || (t.ok && paid >= effective / 10)) };
 }
 
@@ -949,6 +1015,7 @@ export interface FoldCand {
 	saveEst: number; // entryTokens - phTokens (or conservative estimate until materialized)
 	superseded: boolean;
 	age: number;
+	actMult: number; // P-independent ACT-R + S3-FIFO activation multiplier in [0.5, 2.5]
 }
 
 export interface PreparedPlanView {
@@ -1041,9 +1108,10 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 		const call = calls.get(b.msg.toolCallId);
 		return classifyRecoverability(call?.name ?? b.msg.toolName ?? "", call?.args, textOf((b.raw ?? b.msg).content), o.cwd);
 	};
+	const relevance = computeBlockRelevance(blocks, calls, recalled, handleFor);
 	const addFold = (b: Block, tag: string): boolean => {
 		if (tokOverride.has(b.idx) || recalled.has(handleFor(b.entryId!))) return false;
-		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall);
+		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall, relevance.downstream.get(b.idx));
 		if (ph === null) return false;
 		const phTok = tokensOf({ ...b.msg, content: [{ type: "text", text: ph }] });
 		if (!(phTok < 0.9 * b.tokens)) return false;
@@ -1081,7 +1149,7 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 		if (fc.target) return fc.target;
 		const b = blocks[fc.blockIdx];
 		if (!b || !b.entryId) return null;
-		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall);
+		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall, relevance.downstream.get(b.idx));
 		if (ph === null) return null;
 		const phTok = tokensOf({ ...b.msg, content: [{ type: "text", text: ph }] });
 		if (!(phTok < 0.9 * b.tokens)) return null;
@@ -1097,7 +1165,7 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 		}
 		if (!b.entryId || recalled.has(handleFor(b.entryId))) return null;
 		const estPh = Math.min(320, Math.floor(b.tokens * 0.25));
-		const fc: FoldCand = { blockIdx: b.idx, entryId: b.entryId, entryTokens: b.tokens, recover: classify(b), tag, target: null, startTok: start[b.idx], saveEst: Math.max(1, b.tokens - estPh), superseded: isSup, age: b.age };
+		const fc: FoldCand = { blockIdx: b.idx, entryId: b.entryId, entryTokens: b.tokens, recover: classify(b), tag, target: null, startTok: start[b.idx], saveEst: Math.max(1, b.tokens - estPh), superseded: isSup, age: b.age, actMult: relevance.activation.get(b.idx) ?? 1.0 };
 		if (eager) {
 			const t = materialize(fc);
 			if (!t) return null;
@@ -1204,12 +1272,12 @@ function solvePrefixSuffix(v: PreparedPlanView, law: Law, keep: number): { folds
 	}
 	const need = Math.max(0, ctxEst - coldCap);
 	const baseSave = Math.max(0, ctxEst - v.ctxAfterFolds);
-	// P-independent selective -age + size recall risk c_i (0 for superseded; scaled by P*C(F), 0 at P=0!)
+	// P-independent selective -age + ACT-R/S3-FIFO activation + size recall risk c_i (0 for superseded; scaled by P*C(F), 0 at P=0!)
 	const risks = cands.map((fc) => {
 		if (fc.superseded) return 0;
 		const dReal = c * fc.saveEst;
 		const recMult = fc.recover === "nonrereadable" ? 1.0 : 0.5;
-		const ageFactor = 0.35 / (1 + fc.age / 8);
+		const ageFactor = (0.35 / (1 + fc.age / 8)) * fc.actMult;
 		const sizeFactor = Math.sqrt(Math.max(1, (c * fc.entryTokens) / 2_000));
 		return ageFactor * recMult * sizeFactor * (r * B + w * Math.min(dReal, 2_000) + out * 150);
 	});
@@ -1217,7 +1285,7 @@ function solvePrefixSuffix(v: PreparedPlanView, law: Law, keep: number): { folds
 	const scoreOf = (saveEst: number, startTok: number, sumRisk: number): number => {
 		const D = c * saveEst;
 		const xMin = quantumFloor(real(startTok), law.quantum);
-		const uTilde = rEff * hazardIntegral(D, law.g, h) + (eta + dw) * D;
+		const uTilde = rEff * hazardIntegral(D, law.g, h) + (eta + dw) * D + cliffGain(law.tiers, B, B - D, pr, law.g, h);
 		const gPen = dw * Math.max(0, B - xMin) + sumRisk;
 		return uTilde - law.pWarm * gPen;
 	};
@@ -1275,6 +1343,21 @@ function solvePrefixSuffix(v: PreparedPlanView, law: Law, keep: number): { folds
 			sumR += risks[j];
 			chosen.push(j);
 		}
+		// Prefix-Cache Lemma 1b (Free-Rider batch eviction at room pressure): once anchor k is paid for,
+		// piggyback unreferenced low-density one-hit wonders at j > k for zero additional cache-rebuild cost.
+		if (room !== null && B >= room) {
+			const inChosen = new Set(chosen);
+			for (let di = 0; di < N; di++) {
+				const j = byDensity[di];
+				if (j <= k || inChosen.has(j)) continue;
+				if (cands[j].actMult > 0.5 || densities[j] > 0.05) continue;
+				if (save + cands[j].saveEst > baseSave + 1e-6) continue;
+				save += cands[j].saveEst;
+				sumR += risks[j];
+				chosen.push(j);
+				inChosen.add(j);
+			}
+		}
 		// Skip tiny non-superseded single-item tail fragments that fall far short of coldCap when larger suffix sets exist
 		if (chosen.length === 1 && !cands[k].superseded && save < 0.5 * need && baseSave >= need) continue;
 		const val = scoreOf(save, xStart, sumR);
@@ -1303,7 +1386,7 @@ export function pricePrepared(v: PreparedPlanView | null, o: PlanOpts): { f: Pla
 	const burstQ0 = law.burstQ0 ?? 0;
 	const trig = law.pWarm < 0.5 ? "cold" : "valve";
 	const gate = (where: "summary" | "plan" | "guard", B: number, A: number, r: number | null, call: number, T: number, Tsuf?: number, cut?: boolean, isReady?: boolean, key?: string): boolean => {
-		const t = lawTerms(B, A, law.pWarm, r, law.pr, law.g, call, T, o.keep, h, burstQ0);
+		const t = lawTerms(B, A, law.pWarm, r, law.pr, law.g, call, T, o.keep, h, burstQ0, law.tiers);
 		o.trace?.push({ where, ...t, ...(r !== null ? { keep: o.keep } : {}), ...(Tsuf !== undefined ? { Tsuf } : {}), ...(cut !== undefined ? { cut } : {}), ...(isReady ? { ready: true } : {}), ...(key !== undefined ? { key } : {}) });
 		return t.ok;
 	};
@@ -1346,8 +1429,8 @@ export function pricePrepared(v: PreparedPlanView | null, o: PlanOpts): { f: Pla
 			if (pre[k] < 2 * Sr || ctxAfterFolds - pre[k] + Sr > coldCap) return false;
 			if (k === paying) return true;
 			const call = cutCall(k), afterR = real(ctxAfterFolds - pre[k] + Sr);
-			return lawTerms(c * pre[k], c * Sr, law.pWarm, null, law.pr, law.g, call, c * Sr, o.keep, h, burstQ0).ok
-				&& lawTerms(real(ctxEst), afterR, law.pWarm, room, law.pr, law.g, call, afterR, o.keep, h, burstQ0).ok;
+			return lawTerms(c * pre[k], c * Sr, law.pWarm, null, law.pr, law.g, call, c * Sr, o.keep, h, burstQ0, law.tiers).ok
+				&& lawTerms(real(ctxEst), afterR, law.pWarm, room, law.pr, law.g, call, afterR, o.keep, h, burstQ0, law.tiers).ok;
 		});
 		if (semCands.length >= 2) {
 			const kStar = selectSemanticCut(blocks, calls, semCands);
@@ -1383,8 +1466,8 @@ export function selectPlan(q: ReturnType<typeof plan>, o: PlanOpts): PlanResult 
 		const isCut = p.cutIdx !== null;
 		const Uq = isCut ? 0 : quantumFloor(sizeOf(p.scale, untouchedEst(p.blocks, p.folds, false)), law.quantum);
 		const Tsuf = isCut ? A : Math.max(0, A - Uq);
-		const t = o.application ? guardTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, o.rent ?? 0, o.keep, h, Tsuf, burstQ0)
-			: lawTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, 0, Tsuf, o.keep, h, burstQ0);
+		const t = o.application ? guardTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, o.rent ?? 0, o.keep, h, Tsuf, burstQ0, law.tiers)
+			: lawTerms(p.ctxTokens, A, law.pWarm, room, law.pr, law.g, 0, Tsuf, o.keep, h, burstQ0, law.tiers);
 		o.trace?.push({ ...t, keep: o.keep, Tsuf, where: o.application ? "guard" : "plan", ...(o.application ? { rent: o.rent ?? 0 } : {}), cut: isCut, ...(ready ? { ready: true } : {}) });
 		return t.ok && (isCut || p.folds.length > 0);
 	};

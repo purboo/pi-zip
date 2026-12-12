@@ -265,3 +265,113 @@ export function selectSemanticCut(blocks: Block[], calls: Calls, candCuts: numbe
 	}
 	return bestK;
 }
+
+const STRUCT_ID_RE = /\b(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]{2,}|[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,6}|[A-Z][A-Z0-9_]{2,}(?:-[A-Za-z0-9_]+)*|[a-z]+_[a-z0-9_]{2,}|[a-z]+[A-Z][A-Za-z0-9]{2,}|[0-9a-f]{7,40})\b/g;
+
+/** Extract up to `cap` structural identifiers (paths, UPPER_KEYS, snake_case, camelCase, 7+ hex) from text. */
+export function extractGroundedIds(text: string, cap = 48): Set<string> {
+	const out = new Set<string>();
+	if (!text) return out;
+	const sample = text.length > 24_000 ? `${text.slice(0, 14_000)}\n${text.slice(-10_000)}` : text;
+	STRUCT_ID_RE.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = STRUCT_ID_RE.exec(sample)) !== null) {
+		const tok = m[0].toLowerCase();
+		if (tok.length < 4 || STOP_TOK.has(tok) || /^\d+$/.test(tok)) continue;
+		out.add(tok);
+		if (out.size >= cap) break;
+	}
+	return out;
+}
+
+/**
+ * Tishby Observed-Y & ACT-R / S3-FIFO Structural Reference Index (O(N + T), P-independent, deterministic I4).
+ * Computes in one pass:
+ *   - downstream: per toolResult block.idx, grounded identifiers appearing in LATER non-tool messages (observed relevance Y)
+ *   - activation: per toolResult block.idx, ACT-R base-level activation multiplier in [0.5, 2.5]:
+ *       * referenced later -> 1.0 + 0.55 * ln(1 + sum (now - tau + 1)^(-0.5)), capped at 2.5
+ *       * S3-FIFO quick demotion: age >= 6 with 0 downstream references -> 0.5 (one-hit wonder)
+ *       * S3-FIFO ghost promotion: handle in `recalled` -> >= 2.0
+ */
+export function computeBlockRelevance(
+	blocks: Block[],
+	calls: Calls,
+	recalled?: ReadonlySet<string>,
+	handleOf?: (entryId: string) => string,
+): { downstream: Map<number, Set<string>>; activation: Map<number, number> } {
+	const downstream = new Map<number, Set<string>>();
+	const activation = new Map<number, number>();
+	if (!blocks.length) return { downstream, activation };
+
+	// 1. Collect candidate toolResult ids & document frequencies across toolResults
+	const trIds = new Map<number, Set<string>>();
+	const df = new Map<string, number>();
+	const postings = new Map<string, number[]>();
+	let totalAsst = 0;
+	const blockAsst = new Int32Array(blocks.length);
+	for (let i = 0; i < blocks.length; i++) {
+		const b = blocks[i];
+		if (b.kind === "assistant") totalAsst++;
+		blockAsst[i] = totalAsst;
+		if (b.kind !== "toolResult" || b.edited) continue;
+		const ids = extractGroundedIds(textOf((b.raw ?? b.msg).content), 48);
+		if (!ids.size) continue;
+		trIds.set(b.idx, ids);
+		for (const id of ids) {
+			df.set(id, (df.get(id) ?? 0) + 1);
+			let arr = postings.get(id);
+			if (!arr) postings.set(id, (arr = []));
+			arr.push(b.idx);
+		}
+	}
+
+	// 2. Scan non-tool messages (assistant text + toolCall args + user text) for reference events (i, tau)
+	const refPower = new Map<number, number>();
+	const refCount = new Map<number, number>();
+	for (let i = 0; i < blocks.length; i++) {
+		const b = blocks[i];
+		if (b.kind !== "assistant" && b.kind !== "user") continue;
+		const parts: string[] = [textOf(b.msg?.content)];
+		if (b.kind === "assistant" && Array.isArray(b.msg?.content)) {
+			for (const c of b.msg.content) {
+				if (c?.type === "toolCall" && c.arguments) parts.push(normalizeCallArgs(c.arguments));
+			}
+		}
+		const msgIds = extractGroundedIds(parts.join("\n"), 64);
+		if (!msgIds.size) continue;
+		const tau = blockAsst[i];
+		const decay = 1 / Math.sqrt(Math.max(1, totalAsst - tau + 1));
+		for (const id of msgIds) {
+			const freq = df.get(id) ?? 0;
+			if (freq === 0 || freq > 4) continue;
+			const list = postings.get(id);
+			if (!list) continue;
+			for (const trIdx of list) {
+				if (trIdx >= b.idx) continue; // only LATER non-tool messages count as downstream Y
+				let ds = downstream.get(trIdx);
+				if (!ds) downstream.set(trIdx, (ds = new Set()));
+				if (ds.size < 48) ds.add(id);
+				refPower.set(trIdx, (refPower.get(trIdx) ?? 0) + decay);
+				refCount.set(trIdx, (refCount.get(trIdx) ?? 0) + 1);
+			}
+		}
+	}
+
+	// 3. Convert to bounded P-independent ACT-R + S3-FIFO activation multiplier
+	for (const b of blocks) {
+		if (b.kind !== "toolResult") continue;
+		const refs = refCount.get(b.idx) ?? 0;
+		const pwr = refPower.get(b.idx) ?? 0;
+		let mult = 1.0;
+		if (refs > 0) {
+			mult = Math.min(2.5, 1.0 + 0.55 * Math.log(1 + pwr));
+		} else if (b.age >= 6) {
+			mult = 0.5; // S3-FIFO probation quick demotion for unreferenced one-hit wonders
+		}
+		if (recalled && handleOf && b.entryId && recalled.has(handleOf(b.entryId))) {
+			mult = Math.max(mult, 2.0); // S3-FIFO ghost promotion
+		}
+		activation.set(b.idx, mult);
+	}
+	return { downstream, activation };
+}

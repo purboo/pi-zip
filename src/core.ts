@@ -5,7 +5,7 @@ import { detectCold, modelKey, resolveTtl, type ColdInfo } from "./cache.ts";
 import { supersededIndices } from "./causal.ts";
 import { validateEdits } from "./guard.ts";
 import { GAP_EDGES, lawPrices, pWarm, type Entry, type PriceRatioStat } from "./learn.ts";
-import { buildBlocks, calibrate, compactionRoom, G0, plan, planViewKey, preparePlanView, pricePrepared, selectPlan, sizeOf, STALE_READ_COOL, staleReadIndices, toolCallIndex, untouchedEst, UNIT, type Block, type Cut, type FoldTarget, type Law, type PlanOpts, type PlanResult, type PreparedPlanView, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
+import { buildBlocks, calibrate, compactionRoom, extractModelTiers, G0, plan, planViewKey, preparePlanView, pricePrepared, selectPlan, sizeOf, STALE_READ_COOL, staleReadIndices, toolCallIndex, untouchedEst, UNIT, type Block, type Cut, type FoldTarget, type Law, type PlanOpts, type PlanResult, type PreparedPlanView, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
 import type { FileRecall } from "./recallfile.ts";
 import { clamp, PRODUCT, type Any } from "./util.ts";
 
@@ -180,15 +180,19 @@ export function grow(g: number, deltas: number[], d: number): { g: number; delta
 
 // ---- law ----------------------------------------------------------------------------------------------------------------------
 
-/** The law's inputs at P(warm) `pWarm`: usage-derived or class prices of Λ's model (its tier decides the 1-hour premium), growth g, P, optional hazard h and storm q0. */
-export const lawOf = (branch: Any[], lam: Learned, pWarm: number): Law => ({
-	pr: lawPrices(lam.ent?.cls, resolveTtl(lam.model, branch, lam.tier).ms >= 3_600_000, lam.priceRatio),
-	g: lam.g,
-	pWarm,
-	...(lam.h && lam.h > 0 ? { h: lam.h } : {}),
-	...(lam.burstQ0 && lam.burstQ0 >= 0.10 ? { burstQ0: lam.burstQ0 } : {}),
-	...(lam.quantum && (lam.quantum.q > 1 || lam.quantum.tailOff > 0) ? { quantum: lam.quantum } : {}),
-});
+/** The law's inputs at P(warm) `pWarm`: usage-derived or class prices of Λ's model (its tier decides the 1-hour premium), growth g, P, optional hazard h, storm q0, quantum and pricing tiers. */
+export const lawOf = (branch: Any[], lam: Learned, pWarm: number): Law => {
+	const tiers = extractModelTiers(lam.model);
+	return {
+		pr: lawPrices(lam.ent?.cls, resolveTtl(lam.model, branch, lam.tier).ms >= 3_600_000, lam.priceRatio),
+		g: lam.g,
+		pWarm,
+		...(lam.h && lam.h > 0 ? { h: lam.h } : {}),
+		...(lam.burstQ0 && lam.burstQ0 >= 0.10 ? { burstQ0: lam.burstQ0 } : {}),
+		...(lam.quantum && (lam.quantum.q > 1 || lam.quantum.tailOff > 0) ? { quantum: lam.quantum } : {}),
+		...(tiers ? { tiers } : {}),
+	};
+};
 
 // ---- plan ---------------------------------------------------------------------------------------------------------------------
 
