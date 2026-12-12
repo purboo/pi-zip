@@ -293,6 +293,18 @@ export function extractGroundedIds(text: string, cap = 48): Set<string> {
  *       * S3-FIFO quick demotion: age >= 6 with 0 downstream references -> 0.5 (one-hit wonder)
  *       * S3-FIFO ghost promotion: handle in `recalled` -> >= 2.0
  */
+/**
+ * Lykouris-Vassilvitskii (ICML 2018) learning-augmented revisit weight (v0.9.0 Track C-2).
+ * Smooth empirical Bayesian revisit rate h_hat = (recalled + 0.5) / (folded + 5.0), blended with
+ * conservative worst-case weight 1.0 via robustness parameter lambda = 0.35. Strictly P-independent.
+ */
+export function lv18RevisitWeight(folded: number, recalled: number, lambda = 0.35): number {
+	const h = (Math.max(0, recalled) + 0.5) / (Math.max(0, folded) + 5.0);
+	const pred = Math.max(0.6, Math.min(2.0, 0.6 + 2.8 * h));
+	const lam = Math.max(0, Math.min(1, lambda));
+	return (1 - lam) * pred + lam * 1.0;
+}
+
 export function computeBlockRelevance(
 	blocks: Block[],
 	calls: Calls,
@@ -357,7 +369,17 @@ export function computeBlockRelevance(
 		}
 	}
 
-	// 3. Convert to bounded P-independent ACT-R + S3-FIFO activation multiplier
+	// 3. Convert to bounded P-independent ACT-R + S3-FIFO + LV18 activation multiplier
+	const toolFolded = new Map<string, number>();
+	const toolRecalled = new Map<string, number>();
+	for (const b of blocks) {
+		if (b.kind !== "toolResult") continue;
+		const t = String(calls.get(b.msg?.toolCallId)?.name ?? b.msg?.toolName ?? "tool");
+		if (b.edited || b.ours) toolFolded.set(t, (toolFolded.get(t) ?? 0) + 1);
+		if (recalled && handleOf && b.entryId && recalled.has(handleOf(b.entryId))) {
+			toolRecalled.set(t, (toolRecalled.get(t) ?? 0) + 1);
+		}
+	}
 	for (const b of blocks) {
 		if (b.kind !== "toolResult") continue;
 		const refs = refCount.get(b.idx) ?? 0;
@@ -367,6 +389,12 @@ export function computeBlockRelevance(
 			mult = Math.min(2.5, 1.0 + 0.55 * Math.log(1 + pwr));
 		} else if (b.age >= 6) {
 			mult = 0.5; // S3-FIFO probation quick demotion for unreferenced one-hit wonders
+		}
+		const t = String(calls.get(b.msg?.toolCallId)?.name ?? b.msg?.toolName ?? "tool");
+		const fCnt = toolFolded.get(t) ?? 0;
+		const rCnt = toolRecalled.get(t) ?? 0;
+		if (fCnt > 0 || rCnt > 0) {
+			mult = Math.max(0.5, Math.min(2.5, mult * lv18RevisitWeight(fCnt, rCnt)));
 		}
 		if (recalled && handleOf && b.entryId && recalled.has(handleOf(b.entryId))) {
 			mult = Math.max(mult, 2.0); // S3-FIFO ghost promotion

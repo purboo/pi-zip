@@ -9,7 +9,8 @@ import { agentDir, burstEvictRate, cacheQuantumOf, callLatencyQ90, curve, descri
 import { repairPayload } from "./guard.ts";
 import { candidateOf, decideEdits, checkEdits, clock, decideRun, inRunClock, requestBranch, want, decideTurnEnd, grow, headOf, planOpts, readyOf, rentOf, runPlanOf, scaleOf, unusedOf, valvePlanOf, SUMMARY_CUSTOM, type Artifact, type Avail, type Env, type Learned } from "./core.ts";
 import { fmtK, Stats, noticeDesc, noticeText, type NoticeAction, type NoticeData, type ZipControl } from "./notice.ts";
-import { applyPlanToMessages, buildBlocks, compactionRoom, countUserTurns, G0, keepRecentTokensFor, piCanCompact, piContextTokens, reserveTokensFor, sizeOf, wireTokensOf, UNIT, type Block, type Cut, type FoldTarget, type PlanOpts, type PlanResult, type PreparedPlanView, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
+import { applyPlanToMessages, buildBlocks, compactionRoom, countUserTurns, extractModelTiers, G0, keepRecentTokensFor, piCanCompact, piContextTokens, reserveTokensFor, sizeOf, wireTokensOf, UNIT, type Block, type Cut, type FoldTarget, type PlanOpts, type PlanResult, type PreparedPlanView, type RunPlan, type Scale, type SysInfo } from "./plan.ts";
+import { applyLazyLens } from "./lens.ts";
 import { handleFor, PH_MARK, RECALL_TOOL } from "./placeholder.ts";
 import { branchOutputs, recalledHandlesFromBranch, resolveHandlesInBranch } from "./recall.ts";
 import { cleanupRecall, commandNamesRecall, fileRecallFor, materialize, parseRecallPath, recallRoot, recallRootShown, rewriteCommand, sidDir, type FileRecall } from "./recallfile.ts";
@@ -303,6 +304,7 @@ export class Zip implements ZipControl {
 		if (!this.show(ctx, { v: 2, kind: "state", word, reason, text, before: 0, after: 0, desc: "", ...(key !== word ? { key } : {}) })) this.notify(ctx, text);
 	}
 	private statesShown = new Set<string>();
+	private lensSticky = new Map<string, string>();
 
 	/** First pi-zip session on this machine: one line that explains when older context changes. */
 	welcome(ctx: Any) {
@@ -515,6 +517,7 @@ export class Zip implements ZipControl {
 		for (const h of recalledHandlesFromBranch(branch)) this.recalled.add(h);
 		this.model = ctx?.model;
 		this.ttlNoticed = false;
+		this.lensSticky.clear();
 		this.restoreState(branch);
 		this.nextEdit = pendingSummary(branch) ? this.scaleOf(ctx).O : null;
 		this.detectConflict(ctx);
@@ -1247,7 +1250,7 @@ export class Zip implements ZipControl {
 		if (ctx?.signal?.aborted) return undefined; // Esc (Pi cancelled the prompt): this request never goes out, so nothing is applied or announced
 		this.rent = rentNext; // only a request that passed cancellation earns rent or ends the stretch
 		const plan = this.runPlan && !this.runPlan.persisted ? this.runPlan : null;
-		const out = plan ? applyPlanToMessages(e.messages, plan) : null;
+		let out = plan ? applyPlanToMessages(e.messages, plan) : null;
 		if ((first && this.pWarm < 0.5) || out || plan?.native) this.rent = 0; // R14: an applied rewrite or a cold request ends the rent stretch
 		if (plan && (out || plan.native)) { // a native summary is already in the request Pi built: it still goes out with this request
 			if (!plan.sent) this.nextEdit = plan.untouched ?? 0;
@@ -1259,6 +1262,19 @@ export class Zip implements ZipControl {
 				const live = plan.folds.filter((t) => applied.has(t.entryId));
 				this.noticeFor(ctx, plan, live, plan.cut ?? plan.native ?? null, plan.ctxBefore, sizeOf(plan.scale, (out?.messages ?? e.messages).filter((m: Any) => m.role !== "system").reduce((n: number, m: Any) => n + wireTokensOf(m), 0)));
 			}
+		}
+		const m = ctx?.model ?? this.model;
+		const baseMsgs = out ? out.messages : e.messages;
+		const lensOut = process.env.PI_ZIP_LAZY_LENS === "0" ? null : applyLazyLens(baseMsgs, {
+			branch: this.branch(ctx),
+			tiers: extractModelTiers(m),
+			room: compactionRoom(m?.contextWindow, reserveTokensFor(ctx)),
+			scale: plan?.scale ?? null,
+			stickyCache: this.lensSticky,
+		});
+		if (lensOut) {
+			this.ledger({ type: "lazy_lens", lensed: lensOut.lensed, savedTok: lensOut.savedTok });
+			out = { messages: lensOut.messages, applied: out?.applied ?? new Set<string>() };
 		}
 		this.requestStart(ctx);
 		return out ? { messages: out.messages } : undefined;

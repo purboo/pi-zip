@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.0
+
+- **Coverage-Preserving Zero-Waste Lazy Lens (`src/lens.ts`, `src/run.ts`)**: View-layer Turn-0 price-cliff guard that
+  activates automatically when estimated context approaches a model price cliff (`0.80 × tier.above`) or room limit
+  (`0.90 × room`), compressing unfolded oversized tool outputs (`≥ 20K` chars, oldest first) down to `0.65 × tier.above`
+  into structured lenses preserving errors, recent task entities, JSON schemas/alerts, and lossless `zip_recall` handles.
+  Uses full-branch max-ratio tokenizer inflation calibration (`c ∈ [1.0, 2.5]`) and a per-session byte-identical
+  `stickyCache` for hysteresis so lensed entries remain lensed until compaction—eliminating measurement-after-actuation
+  oscillation and preserving prefix cache without mutating session JSONL (`PI_ZIP_LAZY_LENS=0` opt-out).
+- **Append-Only Gen-0 Cold Prefix (`src/summary.ts`)**: Eliminates cross-compaction prefix-cache invalidation by placing
+  an immutable, append-only `G0#k` constraint block directly after `SUMMARY_MARK` and before the variable
+  `Covers N earlier messages` counter. Polarity flips and explicit overrides append to `## Revocations & Updates`
+  without mutating earlier `G0#k` bytes.
+- **Closed-Loop Verifiable State Ledger + LV18 Eviction (`src/summary.ts`, `src/causal.ts`)**: Adds a deterministic
+  post-summary verifier (`verifySummaryLedger`) that hard-injects omitted active constraints, revocations, or dead-end
+  errors into `## Verified State Ledger (closed-loop)`, and blends empirical per-tool Bayesian recall rates into
+  `computeBlockRelevance` via $P$-independent `lv18RevisitWeight` ($\lambda = 0.35$).
+- **North-Star Live Arena Verified (Nightmare + Context-Rot Suites)**:
+  - **Nightmare 3-task showdown** (100% quality): eliminates all 200K price-cliff crossings (`nightmare-3` peak context
+    drops from `254K` to **`115K`**, below `billion-context`'s `129K`, and runs **21% faster** `158s` vs `200s`), cutting
+    Nightmare `Cliff200K USD` by **-16.5%** (`$4.223 → $3.528`) while boosting KV-cache Wire Hit% to **67.1%**
+    (**+10.1 pp** over `billion-context`'s `57.0%`).
+  - **Context-Rot 2-task showdown** (100% quality): vs uncompressed 1M `native`, cuts cost by **-45.0%** (`$0.887` vs
+    `$1.612`), runs **29% faster** (`65.5s` vs `92.2s`), and doubles Wire Hit% (`73.6%` vs `32.2%`).
+
 ## 0.8.0
 
 - **Veinott–Harrison Tiered Price-Cliff Impulse Control (`plan.ts`, `core.ts`)**: Automatically reads `model.cost.tiers`

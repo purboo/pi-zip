@@ -63,6 +63,12 @@ const TABLE_ROW = new RegExp(`^- (${H}) · (\\S+)((?: [^·]*?)?)(?: · (${W}))?(
 const ENTITY_HEAD = "## Entity handle directory";
 const ENTITY_ROW = new RegExp(`^- (.+?): (${H})(?: \\[prev ([0-9a-z ]+)\\])? ×(\\d+) \\(([^)]+)\\)$`);
 const PINNED_HEAD = "## Pinned user constraints (verbatim)";
+export const GEN0_HEAD = PINNED_HEAD;
+export const REVOKES_HEAD = "## Revocations & Updates";
+export const LEDGER_HEAD = "## Verified State Ledger (closed-loop)";
+const GEN0_MAX_CHARS = 3_200;
+const REVOKE_RE =
+	/\b(instead|override|overrides|overriding|ignore|forget|no longer|replace|change\b.*\bto|now use|switch to|revoke|cancel|drop the|do not use|don't use)\b|\u6539\u4e3a|\u6539\u7528|\u4e0d\u8981|\u53d6\u6d88|\u8986\u76d6|\u5ffd\u7565|\u4f5c\u5e9f|\u66ff\u6362\u4e3a/i;
 const INDEX_HEAD = "## Handle index";
 /** Budget of the compact fallback "Handle index" section, in tokens (M5: reduced from 2,500 -> 550; entity directory covers repeated entities). */
 export const INDEX_TOKENS = envInt("SUM_INDEX_TOKENS", 550);
@@ -212,6 +218,9 @@ export interface ParsedSummary {
 }
 
 const SECTIONS: Array<[RegExp, string]> = [
+	[/^## Gen-0 Invariants/, "gen0"],
+	[/^## Revocations & Updates/, "revokes"],
+	[/^## Verified State Ledger/, "ledger"],
 	[/^## Pinned user constraints/, "pinned"],
 	[/^## User requests/, "users"],
 	[/^## Files touched/, "files"],
@@ -427,6 +436,157 @@ const pinTopicTokens = (s: string): Set<string> => argTokens(s.replace(/\[supers
  * Deterministic bilingual extraction of hard user constraints/red-lines (zero LLM cost, age-stratified tier-0 retention
  * + deterministic polarity-reversal supersession marking).
  */
+/** Parse append-only Gen-0 invariant lines (G0#k: ...) verbatim from a previous summary. */
+export function parseGen0(text: string | null): string[] {
+	if (!text) return [];
+	const lines = text.split("\n");
+	const items: string[] = [];
+	let inGen0 = false;
+	for (const l of lines) {
+		if (l === GEN0_HEAD) { inGen0 = true; continue; }
+		if (inGen0) {
+			if (l.startsWith("## ") || COVERS_ROW.test(l)) break;
+			if (/^G0#\d+:\s+/.test(l)) items.push(l);
+		}
+	}
+	return items;
+}
+
+export interface Gen0Build {
+	items: string[];
+	revocations: string[];
+	active: string[];
+	rebased: boolean;
+}
+
+/**
+ * Append-Only Gen-0 Cold Prefix (v0.9.0 Track B):
+ * Existing G0#1..G0#k lines are NEVER mutated or reordered in place; new constraints append as G0#(k+1),
+ * and polarity/override reversals are emitted into Gen-1 `revocations` so SUMMARY_MARK + Gen-0 stays a
+ * byte-exact prefix across compactions (prefix-cache reuse).
+ */
+export function buildGen0(prevSummary: string | null, newUsers: readonly string[], maxChars = GEN0_MAX_CHARS): Gen0Build {
+	const prevItems = parseGen0(prevSummary);
+	const norm = (s: string) => s.replace(/^G0#\d+:\s*/, "").replace(/^[-*•\s]+/, "").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 80);
+	const seen = new Set(prevItems.map(norm));
+
+	const added: string[] = [];
+	const newRaw: string[] = [];
+	for (const req of newUsers) {
+		for (const rawLine of req.split("\n")) {
+			const clean = rawLine.replace(/^[-*•\d.)\s]+/, "").trim();
+			if (clean.length < 6 || !(PIN_RE.test(clean) || REVOKE_RE.test(clean))) continue;
+			const clipped = clip(clean, PIN_ITEM_CHARS);
+			const k = norm(clipped);
+			if (seen.has(k)) continue;
+			seen.add(k);
+			newRaw.push(clipped);
+		}
+	}
+
+	let nextId = prevItems.length + 1;
+	for (const c of newRaw) {
+		added.push(`G0#${nextId++}: ${c}`);
+	}
+
+	let items = [...prevItems, ...added];
+	let rebased = false;
+
+	// Detect revocations (polarity flip or explicit override language with topic overlap) WITHOUT mutating earlier G0 lines
+	const allBody = items.map((l) => l.replace(/^G0#\d+:\s*/, ""));
+	const pols = allBody.map(pinPolarity);
+	const topics = allBody.map(pinTopicTokens);
+	const revokedIdx = new Set<number>();
+	const revocations: string[] = [];
+	for (let i = 0; i < items.length - 1; i++) {
+		if (topics[i].size < 2) continue;
+		for (let j = items.length - 1; j > i; j--) {
+			if (topics[j].size < 2) continue;
+			let inter = 0;
+			for (const t of topics[i]) if (topics[j].has(t)) inter++;
+			const jac = tokenJaccard(topics[i], topics[j]);
+			const overlap = inter / Math.max(1, Math.min(topics[i].size, topics[j].size));
+			const isFlip = pols[i] !== 0 && pols[j] === -pols[i] && (jac >= 0.40 || (inter >= 2 && overlap >= 0.50));
+			const isExplicitOverride = REVOKE_RE.test(allBody[j]) && inter >= 2 && overlap >= 0.30;
+			if (isFlip || isExplicitOverride) {
+				revokedIdx.add(i);
+				const idOld = items[i].split(":")[0];
+				const idNew = items[j].split(":")[0];
+				revocations.push(`- Revokes ${idOld} → active rule is ${idNew}: ${clip(allBody[j], 130)}`);
+				break;
+			}
+		}
+	}
+
+	const totalLen = items.reduce((n, l) => n + l.length + 1, 0);
+	if (totalLen > maxChars) {
+		// Rebase only when Gen-0 cap is exceeded: keep earliest 2 root invariants + newest active items within budget
+		const live = items.filter((_, i) => !revokedIdx.has(i));
+		const kept: string[] = [];
+		const roots = live.slice(0, PIN_ROOT_KEEP);
+		const tail = live.slice(PIN_ROOT_KEEP).reverse();
+		let used = 0;
+		for (const r of roots) {
+			if (used + r.length + 1 <= maxChars) { kept.push(r); used += r.length + 1; }
+		}
+		const tailKept: string[] = [];
+		for (const t of tail) {
+			if (used + t.length + 1 <= maxChars) { tailKept.push(t); used += t.length + 1; }
+		}
+		items = [...kept, ...tailKept.reverse()];
+		rebased = true;
+	}
+
+	const active = items.filter((_, i) => !revokedIdx.has(i));
+	return { items, revocations, active, rebased };
+}
+
+/**
+ * Closed-Loop Verifiable State Ledger Gate (v0.9.0 Track C-1):
+ * Verifies that every active Gen-0 constraint, explicit revocation, and key dead-end error is represented
+ * in the final summary (LLM narrative + skeleton). Any omitted invariant is deterministically hard-injected.
+ */
+export function verifySummaryLedger(
+	summaryText: string,
+	activeGen0: readonly string[],
+	revocations: readonly string[],
+	deadEnds: readonly string[],
+	maxChars = 1_200,
+): string {
+	// Check coverage against the narrative portion (if present) or whole summary
+	const narrIdx = summaryText.indexOf("## Narrative");
+	const checkTarget = (narrIdx >= 0 ? summaryText.slice(narrIdx) : summaryText).toLowerCase();
+	const missing: string[] = [];
+
+	const isCovered = (line: string): boolean => {
+		const toks = [...pinTopicTokens(line.replace(/^G0#\d+:\s*/, "").replace(/^- Revokes G0#\d+ → active rule is G0#\d+:\s*/, ""))];
+		if (toks.length === 0) return true;
+		let hits = 0;
+		for (const t of toks) if (checkTarget.includes(t)) hits++;
+		return hits / toks.length >= 0.55;
+	};
+
+	for (const r of revocations) {
+		if (!isCovered(r)) missing.push(`- [REVOCATION] ${r.replace(/^- /, "")}`);
+	}
+	for (const a of activeGen0) {
+		if (!isCovered(a)) missing.push(`- [ACTIVE] ${a}`);
+	}
+	for (const d of deadEnds.slice(0, 4)) {
+		if (!isCovered(d)) missing.push(`- [DEAD-END] ${clip(d, 140)}`);
+	}
+	if (missing.length === 0) return summaryText;
+
+	const lines: string[] = [LEDGER_HEAD];
+	let used = LEDGER_HEAD.length + 1;
+	for (const m of missing) {
+		if (used + m.length + 1 > maxChars) break;
+		lines.push(m);
+		used += m.length + 1;
+	}
+	return lines.length > 1 ? `${summaryText}\n${lines.join("\n")}` : summaryText;
+}
+
 export function extractPinnedConstraints(newUsers: string[], prevPinned: string[], maxChars = BUDGET.pinned): string[] {
 	const found: string[] = [...prevPinned];
 	for (const req of newUsers) {
@@ -694,7 +854,7 @@ const list = (title: string, m: { kept: string[]; omitted: number }, marker: str
  * merged from the previous summary `previous` (any format) and this prefix. `tableText` = the folded-outputs table the caller will
  * append, so the index does not repeat its handles.
  */
-export function skeleton(prefix: Block[], previous: string | null, tableText = "", file?: FileRecall): { text: string; users: number; topEntities: string[] } {
+export function skeleton(prefix: Block[], previous: string | null, tableText = "", file?: FileRecall): { text: string; users: number; topEntities: string[]; gen0: Gen0Build; deadEnds: string[] } {
 	const calls = toolCallIndex(prefix);
 	const results = new Map<string, Block>();
 	for (const b of prefix) if (b.kind === "toolResult") results.set(b.msg.toolCallId, b);
@@ -851,8 +1011,18 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 	const mo = mergeItems(dedupOthers, [], prev.others.omitted, BUDGET.lines, Math.max(150, wf.others), null);
 	const me = mergeItems(dedupErrors, [], prev.errors.omitted, BUDGET.errorLines, Math.max(150, wf.errors), null);
 
-	const out: string[] = [SUMMARY_MARK, introLine];
-	if (pinned.length) {
+	const gen0 = buildGen0(previous, users);
+	const out: string[] = [SUMMARY_MARK];
+	if (gen0.items.length > 0) {
+		// Track B: immutable append-only Gen-0 prefix BEFORE variable introLine counter for cross-compaction prefix cache stability
+		out.push(GEN0_HEAD);
+		out.push(...gen0.items);
+	}
+	out.push(introLine);
+	if (gen0.revocations.length > 0) {
+		out.push(REVOKES_HEAD);
+		out.push(...gen0.revocations);
+	} else if (gen0.items.length === 0 && pinned.length) {
 		out.push(PINNED_HEAD);
 		out.push(...pinned);
 	}
@@ -885,7 +1055,7 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 	const idxTokBudget = Math.min(INDEX_TOKENS, Math.max(120, Math.floor(wf.index / 4)));
 	const index = handleIndex(now, previous, out.join("\n") + "\n" + tableText, idxTokBudget, file);
 	if (index) out.push(index);
-	return { text: out.join("\n"), users: users.length, topEntities: entDir.topEntities };
+	return { text: out.join("\n"), users: users.length, topEntities: entDir.topEntities, gen0, deadEnds: dedupErrors.slice(-6) };
 }
 
 /** Pi's own serializer (lazy import: only needed when a summary is actually written); a plain-text fallback if it is unavailable. */
@@ -1060,6 +1230,11 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, ti
 	// no new narrative: the previous one is carried whole (up to the narrative's own budget), marked as possibly stale, with its time
 	else if (prevNarr) text += `\n${narrCarriedHead(prevNarr.at, clip(nar.error ?? "n/a", 120))}\n${excerpt(prevNarr.text, narrMaxChars, Math.floor(narrMaxChars / 4))}`;
 	else text += `\n## Narrative\n(unavailable: ${nar.error ?? "n/a"}; rely on the sections above and ${how} rather than re-running or re-reading)`;
+	// Track C-1: Closed-Loop Verifiable State Ledger gate ensures LLM narrative never drops active constraints, revocations, or dead-ends
+	const ledgerBudget = Math.max(0, Math.min(1_200, SUMMARY_HARD_CHARS - text.length - tableChars - 40));
+	if (ledgerBudget >= 120 && (sk.gen0.active.length > 0 || sk.gen0.revocations.length > 0 || sk.deadEnds.length > 0)) {
+		text = verifySummaryLedger(text, sk.gen0.active, sk.gen0.revocations, sk.deadEnds, ledgerBudget);
+	}
 	if (table) text += "\n" + table;
 	return {
 		firstKeptEntryId: p.blocks[p.cutIdx!].entryId!,
