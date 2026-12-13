@@ -1,7 +1,7 @@
 // Pure planning: session projection -> which outputs to fold, whether to summarise, where to cut (F5-F10).
 import { computeBlockRelevance, selectSemanticCut, supersededIndices } from "./causal.ts";
 import { classifyRecoverability, type Recover } from "./classify.ts";
-import { handleFor, makePlaceholderFor, pickKeyLines, RECALL_TOOL, shortArgs } from "./placeholder.ts";
+import { handleFor, makePlaceholderFor, MICRO_MIN_CHARS, MICRO_SWARM_CHARS, MICRO_SWARM_COUNT, pickKeyLines, RECALL_TOOL, shortArgs } from "./placeholder.ts";
 import { createHash } from "node:crypto";
 import { basename, resolve } from "node:path";
 import { type Any, COMMIT_CUSTOM, PRODUCT, clamp, envInt, piTokensOf, textOf, tok4, tokensOf } from "./util.ts";
@@ -1109,17 +1109,6 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 		return classifyRecoverability(call?.name ?? b.msg.toolName ?? "", call?.args, textOf((b.raw ?? b.msg).content), o.cwd);
 	};
 	const relevance = computeBlockRelevance(blocks, calls, recalled, handleFor);
-	const addFold = (b: Block, tag: string): boolean => {
-		if (tokOverride.has(b.idx) || recalled.has(handleFor(b.entryId!))) return false;
-		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall, relevance.downstream.get(b.idx));
-		if (ph === null) return false;
-		const phTok = tokensOf({ ...b.msg, content: [{ type: "text", text: ph }] });
-		if (!(phTok < 0.9 * b.tokens)) return false;
-		tokOverride.set(b.idx, phTok);
-		const call = calls.get(b.msg.toolCallId);
-		folds.push({ entryId: b.entryId!, toolCallId: b.msg.toolCallId, visIdx: visOfBlock[b.idx] ?? -1, contentKey: contentKeyOf(b.msg.content), tool: call?.name ?? b.msg.toolName ?? "tool", args: call ? shortArgs(call.args) : "", entryTokens: b.tokens, phTokens: phTok, ph, trig: tag, recover: classify(b) });
-		return true;
-	};
 	const isRecall = (b: Block) => {
 		const call = calls.get(b.msg.toolCallId), name = call?.name ?? b.msg.toolName;
 		if (name === RECALL_TOOL) return true;
@@ -1129,8 +1118,34 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 	const head = law.pr.cls === "automatic" ? (MIN_EXPECT - O) / c : 0;
 	const start: number[] = [];
 	blocks.reduce((acc, b) => ((start[b.idx] = acc), acc + b.tokens), 0);
-	const foldable = (b: Block) => b.kind === "toolResult" && !b.edited && !!b.entryId && tok4(textOf((b.raw ?? b.msg).content)) > foldMin && !isRecall(b) && start[b.idx] >= head && (!o.rereadOnly || classify(b) === "rereadable");
 	const protectedTurn = (b: Block) => b.userTurn >= userTurns - PROTECT_USER_TURNS + 1;
+	// Pressure-gated Micro-Bloat Swarm detection: only when >= 30 aged/unprotected small outputs (480..1000c) accumulate >= 24KB
+	// do we allow compact 1-line micro-stub folding so marathon/chatter sessions don't leak hundreds of KB of tiny tool results.
+	let microCount = 0;
+	let microChars = 0;
+	for (const b of blocks) {
+		if (b.kind !== "toolResult" || b.edited || !b.entryId || isRecall(b) || start[b.idx] < head) continue;
+		if (protectedTurn(b) && !(inturnAge > 0 && b.age >= inturnAge)) continue;
+		const len = textOf((b.raw ?? b.msg).content).length;
+		if (len >= MICRO_MIN_CHARS && len <= 1000) {
+			microCount++;
+			microChars += len;
+		}
+	}
+	const microSwarm = microCount >= MICRO_SWARM_COUNT && microChars >= MICRO_SWARM_CHARS;
+	const addFold = (b: Block, tag: string): boolean => {
+		if (tokOverride.has(b.idx) || recalled.has(handleFor(b.entryId!))) return false;
+		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall, relevance.downstream.get(b.idx), microSwarm);
+		if (ph === null) return false;
+		const phTok = tokensOf({ ...b.msg, content: [{ type: "text", text: ph }] });
+		if (!(phTok < 0.9 * b.tokens)) return false;
+		tokOverride.set(b.idx, phTok);
+		const call = calls.get(b.msg.toolCallId);
+		folds.push({ entryId: b.entryId!, toolCallId: b.msg.toolCallId, visIdx: visOfBlock[b.idx] ?? -1, contentKey: contentKeyOf(b.msg.content), tool: call?.name ?? b.msg.toolName ?? "tool", args: call ? shortArgs(call.args) : "", entryTokens: b.tokens, phTokens: phTok, ph, trig: tag, recover: classify(b) });
+		return true;
+	};
+	const microEligible = (b: Block) => microSwarm && textOf((b.raw ?? b.msg).content).length >= MICRO_MIN_CHARS && (!protectedTurn(b) || (inturnAge > 0 && b.age >= inturnAge)) && !isRecall(b) && start[b.idx] >= head;
+	const foldable = (b: Block) => b.kind === "toolResult" && !b.edited && !!b.entryId && ((tok4(textOf((b.raw ?? b.msg).content)) > foldMin && !isRecall(b) && start[b.idx] >= head) || microEligible(b)) && (!o.rereadOnly || classify(b) === "rereadable");
 	const savings = () => folds.reduce((a, t) => a + t.entryTokens - t.phTokens, 0);
 	let est = ctxEst - savings();
 	const staleIdx = staleReadIndices(blocks, calls, o.cwd);
@@ -1149,7 +1164,7 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 		if (fc.target) return fc.target;
 		const b = blocks[fc.blockIdx];
 		if (!b || !b.entryId) return null;
-		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall, relevance.downstream.get(b.idx));
+		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall, relevance.downstream.get(b.idx), microSwarm);
 		if (ph === null) return null;
 		const phTok = tokensOf({ ...b.msg, content: [{ type: "text", text: ph }] });
 		if (!(phTok < 0.9 * b.tokens)) return null;

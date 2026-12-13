@@ -7,7 +7,10 @@ import { type Any, attempt, clip, fmtWhen, safeSlice, textOf } from "./util.ts";
 export const PH_MARK = "[folded by pi-zip";
 export const RECALL_TOOL = "zip_recall";
 export const PH_MAX_CHARS = 1_280; // hard placeholder budget (<= 320 tok4)
-const MIN_FOLD_CHARS = 1000; // shorter outputs are never worth a placeholder
+const MIN_FOLD_CHARS = 1000; // shorter outputs are never worth a standard placeholder
+export const MICRO_MIN_CHARS = 480; // lower bound for pressure-gated micro-bloat swarm folding
+export const MICRO_SWARM_COUNT = 30; // minimum aged small outputs before micro-bloat folding activates
+export const MICRO_SWARM_CHARS = 24_000; // minimum total chars of aged small outputs before activating
 
 /** Deterministic recall handle for a session entry id: 10-char base36 of sha256("pi-zip:"+id)[0..12). */
 export function handleFor(entryId: string): string {
@@ -1015,11 +1018,29 @@ export function keyTexts(text: string, keep = 8): string[] {
 	return best ? [best.text, ...keys.filter((k) => k !== best).map((k) => k.text)] : [];
 }
 
+/** Compact 1-line placeholder for aged micro-bloat outputs (480..1000 chars) during heavy swarms (saves 75-88%). */
+export function makeMicroPlaceholder(text: string, tool: string, args: string, handle: string, meta: PlaceholderMeta = {}): string | null {
+	if (text.length < MICRO_MIN_CHARS) return null;
+	const outcome = outcomeHint(text, tool, meta.isError);
+	const recall = meta.file
+		? `${meta.file.dir}/${handle}.txt`
+		: !meta.noRecall
+		? `${RECALL_TOOL}("${handle}")`
+		: "re-run/re-read";
+	const head = `${PH_MARK} · ${tool}${args ? " " + clip(args, 36) : ""}${outcome ? ` · ${outcome}` : ""} · ${text.length}c · handle ${handle}] ${recall}`;
+	return head.length <= 160 ? head : safeSlice(head, 0, 160);
+}
+
 /** Placeholder for a toolResult block (null for image results, entries without an id, or short outputs). */
-export function makePlaceholderFor(b: Block, calls: Calls, keep = 8, noRecall = false, file?: FileRecall, downstreamTokens?: ReadonlySet<string>): string | null {
+export function makePlaceholderFor(b: Block, calls: Calls, keep = 8, noRecall = false, file?: FileRecall, downstreamTokens?: ReadonlySet<string>, micro = false): string | null {
 	const content = b.msg.content;
 	if (Array.isArray(content) && content.some((c: Any) => c?.type !== "text")) return null;
 	if (!b.entryId) return null;
 	const call = calls.get(b.msg.toolCallId);
-	return makePlaceholder(textOf(content), call?.name ?? b.msg.toolName ?? "tool", call ? shortArgs(call.args) : "", handleFor(b.entryId), keep, { at: blockTime(b), turn: b.userTurn, isError: !!b.msg.isError, noRecall, file, downstreamTokens });
+	const text = textOf(content);
+	const tool = call?.name ?? b.msg.toolName ?? "tool";
+	const args = call ? shortArgs(call.args) : "";
+	const meta: PlaceholderMeta = { at: blockTime(b), turn: b.userTurn, isError: !!b.msg.isError, noRecall, file, downstreamTokens };
+	if (text.length <= MIN_FOLD_CHARS) return micro ? makeMicroPlaceholder(text, tool, args, handleFor(b.entryId), meta) : null;
+	return makePlaceholder(text, tool, args, handleFor(b.entryId), keep, meta);
 }

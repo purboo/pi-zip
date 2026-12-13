@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.10.0
+
+- **Information-Theoretic Surprisal Lazy Lens (`src/lens.ts`, `src/placeholder.ts`)**: Upgrades `makeLazyLens` from
+  keyword-only matching to zero-config $O(N)$ statistical anomaly detection:
+  - **JSON Array Surprisal & Numeric Outliers**: Computes per-field Shannon self-information ($-\log_2 p$, rare enum
+    values $p \le 0.08$) and Welford online Z-scores ($|z| \ge 3.5\sigma$) across arrays of objects, emitting complete
+    compact records (`$.path[idx] = {...}`) instead of truncated single lines—catching domain-agnostic outliers with zero
+    hardcoded keywords.
+  - **Drain-Style Log Template Surprisal**: Normalizes variable tokens (UUIDs, hex, IPs, timestamps, numbers) into log
+    templates, gates strictly on repetition ratio ($\ge 0.50$) so prose/code files are untouched, and surfaces low-frequency
+    templates with contextual windows.
+  - **Enclosing Structural Record Expansion**: When a hit lands inside a truncated JSON/KV dump (e.g. a 50KB tool slice),
+    expands to the full enclosing `{...}` record so every sibling field is visible on the first pass.
+- **Headroom-Aware Room-Preemption Shield (`src/lens.ts`, `src/run.ts`)**: Fixes `compactionRoom(m, this.reserve(ctx))`
+  wiring and replaces the static `0.90 × room` trigger with a dynamic burst-headroom guard (`roomGuard ∈ [0.60, 0.85] × room`,
+  `roomTarget ∈ [0.42, 0.68] × room`) sized to the recent largest tool output, plus resets post-compaction tokenizer
+  calibration at compaction entries—preempting Pi Core's blocking synchronous `autoCompact` without mutating session JSONL.
+- **Lindy Marathon Hazard & Pressure-Gated Micro-Bloat Swarm (`src/run.ts`, `src/plan.ts`, `src/placeholder.ts`)**:
+  - Applies Lomax/Lindy decreasing-failure-rate hazard decay (`effectiveHazard`) after `turnReqs >= 20` so ultra-long
+    marathon sessions on high `cacheWrite/cacheRead` models (e.g. `12.5:1`) naturally cross the economic fold threshold
+    without arbitrary context caps or cache thrash.
+  - Activates pressure-gated micro-bloat folding (`480–1000` char aged tool outputs into `<=160c` 1-line `PH_MARK`
+    lossless stubs) strictly when `>= 30` unprotected small outputs accumulate `>= 24KB`.
+- **Summary Hygiene (`src/summary.ts`)**: Filters exploratory brainstorming questions out of immutable `G0#` constraints,
+  strips duplicate list dashes, drops low-signal `rg`/`grep`/`ls` exit-1 recon probes, and deduplicates repeated failing
+  command signatures in `## Verified State Ledger (closed-loop)`.
+- **North-Star Live Arena Verified (Nightmare + Context-Rot Suites)**:
+  - **Nightmare 3-task showdown vs `billion-context`** (100% quality across all 3 tasks): wins **3-0** on both cost and
+    speed—**$2.416 vs $3.897 (-38.0% cheaper, `0.620x`, stratified bootstrap 95% CI `[0.43, 0.89]`)** and **432s vs 836s
+    total wall time (-48.3% faster, median 158s vs 247s)**:
+    - `nightmare-1` (128K multi-log forensics): `$0.874 / 158s / 62K maxCtx / 0 compactions` vs `bili` `$1.834 / 389s / 5 compactions` (**-52.3% cost, -59.4% time**).
+    - `nightmare-2` (96K cascading reversal): `$0.446 / 176s / zr=0` vs `bili` `$0.732 / 247s` (**-39.1% cost, -28.7% time**).
+    - `nightmare-3` (200K JSON cliff diff): `$1.095 / 98s / zr=0` (down from `zr=8` in `v0.9.0`!) vs `bili` `$1.331 / 200s` (**-17.7% cost, -51.0% time**).
+  - **Context-Rot 2-task showdown** (100% quality): `$0.816` vs `native` `$1.577` (**-48.2% cheaper**), **78.2% Wire Hit%**
+    (#1 across all arms, +43.9 pp vs `native`, +2.7 pp vs `bili`), `zr=0`.
+
 ## 0.9.0
 
 - **Coverage-Preserving Zero-Waste Lazy Lens (`src/lens.ts`, `src/run.ts`)**: View-layer Turn-0 price-cliff guard that

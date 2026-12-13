@@ -425,6 +425,23 @@ const PIN_RE = /\u7981\u6b62|\u4e25\u7981|\u4e0d\u8981|\u522b\u7528|\u5fc5\u987b
 const PIN_NEG_RE = /\u7981\u6b62|\u4e25\u7981|\u4e0d\u8981|\u522b\u7528|\u4e0d\u80fd|\u5207\u5fcc|\u7edd\u4e0d|\b(?:never|do not|don't|forbid|forbidden|do not touch)\b/i;
 const PIN_POS_RE = /\u5fc5\u987b|\u52a1\u5fc5|\u6c38\u8fdc|\u53ea\u7528|\b(?:must|always|only use|strictly|enable|allow)\b/i;
 const PIN_POLARITY_STRIP_RE = /\u7981\u6b62|\u4e25\u7981|\u4e0d\u8981|\u522b\u7528|\u5fc5\u987b|\u52a1\u5fc5|\u6c38\u8fdc|\u4e0d\u80fd|\u5207\u5fcc|\u7edd\u4e0d|\u53ea\u7528|\b(?:never|must|do not|don't|always|forbid|forbidden|strictly|only use|not|no|yes|enable|disable|allow|disallow)\b/gi;
+// Exploratory/brainstorming questions (CN + EN, ASCII \u escapes) that should NOT be pinned as hard red-line constraints
+// unless they also contain an explicit hard prohibition/mandate.
+const EXPLORATORY_Q_RE = /(?:[?\uff1f]\s*$)|^(?:should\s+we|can\s+we|could\s+we|would\s+you|do\s+we|is\s+it|are\s+we|what\s+if|\u6211\u4eec)?\s*(?:\u8981\u4e0d\u8981|\u80fd\u4e0d\u80fd|\u662f\u5426|\u53ef\u4ee5\u5417|\u884c\u4e0d\u884c|\u597d\u4e0d\u597d)/i;
+const EXPLORATORY_PHRASE_RE = /\u8981\u4e0d\u8981|\u80fd\u4e0d\u80fd|\u662f\u5426|\u53ef\u4ee5\u5417|\b(?:should\s+we|can\s+we|could\s+we|do\s+we\s+want|what\s+if)\b/i;
+const HARD_MANDATE_RE = /\u7981\u6b62|\u4e25\u7981|\u5207\u5fcc|\u7edd\u4e0d|\u7ea2\u7ebf|\u522b\u7528|\u4e0d\u8981\u6539|\u4e0d\u8981\u52a8|\b(?:never|forbid|forbidden|strictly|do not touch|zero[\s-]config)\b/i;
+const LOW_SIGNAL_PROBE_ERR_RE = /^(?:bash\s+)?(?:rg|grep|egrep|fgrep|ls|find|which|test|\[)\b.*(?:\(no output\)|exit(?:ed)?\s+(?:with\s+)?code\s+1\b)/i;
+const FATAL_DEADEND_RE = /\b(?:permission\s+denied|enoent|eacces|enospc|panic|fatal|syntaxerror|typeerror|referenceerror|cannot\s+find|compile|build\s+fail|segfault|bwrap|oom|killed|refused|timeout|rejected)\b/i;
+
+/** Returns true for exploratory brainstorming questions (e.g. "should we ...?" / "\u80fd\u4e0d\u80fd...?") that aren't hard constraints. */
+export function isExploratoryQuestion(clean: string): boolean {
+	if (HARD_MANDATE_RE.test(clean)) return false;
+	const hasQMark = /[?\uff1f]/.test(clean);
+	if (EXPLORATORY_PHRASE_RE.test(clean) && (hasQMark || clean.length <= 96)) return true;
+	if (/[?\uff1f]\s*$/.test(clean) && /^(?:should|can|could|would|do|does|is|are|what|why|how|\u8981\u4e0d\u8981|\u80fd\u4e0d\u80fd|\u662f\u5426|\u6211\u4eec|\u6211\u89c9\u5f97)/i.test(clean)) return true;
+	return EXPLORATORY_Q_RE.test(clean) && EXPLORATORY_PHRASE_RE.test(clean);
+}
+
 const PIN_MAX_ITEMS = 12;
 const PIN_ROOT_KEEP = 2; // age-stratified tier-0: preserve earliest 2 root constraints across arbitrary compaction generations
 const PIN_ITEM_CHARS = 160;
@@ -476,6 +493,7 @@ export function buildGen0(prevSummary: string | null, newUsers: readonly string[
 		for (const rawLine of req.split("\n")) {
 			const clean = rawLine.replace(/^[-*•\d.)\s]+/, "").trim();
 			if (clean.length < 6 || !(PIN_RE.test(clean) || REVOKE_RE.test(clean))) continue;
+			if (isExploratoryQuestion(clean)) continue;
 			const clipped = clip(clean, PIN_ITEM_CHARS);
 			const k = norm(clipped);
 			if (seen.has(k)) continue;
@@ -572,8 +590,22 @@ export function verifySummaryLedger(
 	for (const a of activeGen0) {
 		if (!isCovered(a)) missing.push(`- [ACTIVE] ${a}`);
 	}
-	for (const d of deadEnds.slice(0, 4)) {
-		if (!isCovered(d)) missing.push(`- [DEAD-END] ${clip(d, 140)}`);
+	const seenDeadEnd = new Set<string>();
+	let deadAdded = 0;
+	for (const rawD of deadEnds) {
+		if (deadAdded >= 4) break;
+		const cleanD = rawD.replace(/^\s*-\s+/, "").trim();
+		if (!cleanD) continue;
+		// Filter low-signal recon-miss probe errors (e.g. rg/grep/ls returning exit 1 with no fatal signal)
+		if (LOW_SIGNAL_PROBE_ERR_RE.test(cleanD) && !FATAL_DEADEND_RE.test(cleanD)) continue;
+		// Deduplicate repeated retries of the same failing command by normalized command signature
+		const sig = cleanD.split(":")[0].toLowerCase().replace(/\b\d+\b/g, "<N>").replace(/\s+/g, " ").trim().slice(0, 64);
+		if (seenDeadEnd.has(sig)) continue;
+		seenDeadEnd.add(sig);
+		if (!isCovered(cleanD)) {
+			missing.push(`- [DEAD-END] ${clip(cleanD, 140)}`);
+			deadAdded++;
+		}
 	}
 	if (missing.length === 0) return summaryText;
 
@@ -593,6 +625,7 @@ export function extractPinnedConstraints(newUsers: string[], prevPinned: string[
 		for (const rawLine of req.split("\n")) {
 			const clean = rawLine.replace(/^[-*•\d.)\s]+/, "").trim();
 			if (clean.length < 6 || !PIN_RE.test(clean)) continue;
+			if (isExploratoryQuestion(clean)) continue;
 			found.push(`- ${clip(clean, PIN_ITEM_CHARS)}`);
 		}
 	}

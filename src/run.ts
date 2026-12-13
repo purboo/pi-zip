@@ -116,6 +116,18 @@ interface Start {
 	model: string; // the model it was read for: another model chosen before the run (a before_agent_start handler, say) voids it too
 }
 
+/**
+ * Lindy / Decreasing Failure Rate (Lomax/Pareto) marathon hazard posterior (v0.10.0):
+ * Normal interactive runs (< 20 consecutive requests) use the exact empirical hazard rate h unchanged.
+ * Deep autonomous marathons (turnReqs >= 20) exhibit heavy-tailed residual life E[T - k | T > k] ~ k,
+ * so conditional termination hazard decays as h_0 / (1 + (k - 15) / 25), letting the economic law fold
+ * aged outputs naturally on high-cacheWrite models instead of hoarding to 900K+.
+ */
+export function effectiveHazard(baseH: number, turnReqs: number): number {
+	if (!(baseH > 0) || turnReqs < 20) return baseH;
+	return baseH / (1 + (turnReqs - 15) / 25);
+}
+
 export class Zip implements ZipControl {
 	off = false;
 	quiet = false;
@@ -396,7 +408,7 @@ export class Zip implements ZipControl {
 		const m = ctx?.model ?? this.model;
 		const key = modelKey(m);
 		const stats = loadStats();
-		const h = hazardRate(stats, ctx?.mode === "tui" ? "tui" : "non-tui");
+		const h = effectiveHazard(hazardRate(stats, ctx?.mode === "tui" ? "tui" : "non-tui"), this.turnReqs);
 		const pr = priceRatioOf(stats, key);
 		const burst = burstEvictRate(stats, key);
 		const quantum = cacheQuantumOf(stats, key);
@@ -1268,7 +1280,7 @@ export class Zip implements ZipControl {
 		const lensOut = process.env.PI_ZIP_LAZY_LENS === "0" ? null : applyLazyLens(baseMsgs, {
 			branch: this.branch(ctx),
 			tiers: extractModelTiers(m),
-			room: compactionRoom(m?.contextWindow, reserveTokensFor(ctx)),
+			room: compactionRoom(m, this.reserve(ctx)),
 			scale: plan?.scale ?? null,
 			stickyCache: this.lensSticky,
 		});
