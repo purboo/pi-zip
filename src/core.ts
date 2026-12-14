@@ -255,7 +255,10 @@ export function decideEdits(x: { at: "native" | "run" | "turn_end"; justEdited: 
 	o.application = true;
 	o.justEdited = x.justEdited;
 	o.deferSummary = x.at === "run";
-	const q = plan(x.entries, o), produce = q?.c && !x.ready.some((a) => a.key === q.c!.firstKeptEntryId) ? q.c : null;
+	const q = plan(x.entries, o);
+	// Suppress spawning a competing new summary q.c when a ready summary q.a on this head already passed the law and covers >= 60% of q.c's prefix.
+	const readyCovers = !!(q?.a && q?.c && q.c.prefixTokens > 0 && q.a.prefixTokens >= 0.60 * q.c.prefixTokens);
+	const produce = q?.c && !readyCovers && !x.ready.some((a) => a.key === q.c!.firstKeptEntryId) ? q.c : null;
 	const carriedSavings = cal.c * (o.carriedFolds ?? []).reduce((n, t) => n + t.entryTokens - t.phTokens, 0);
 	const saved = q ? q.f.ctxTokens - (q.a ?? q.f).ctxAfterFolds + (q.a ? q.a.scale.c * (q.a.prefixTokens - q.a.summaryTokensPlanned) : 0) : 0;
 	const b2b = x.justEdited && x.pWarm >= 0.5;

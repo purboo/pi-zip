@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { decideEdits } from "../src/core.ts";
 import { applyLazyLens, LENS_MARK, makeLazyLens } from "../src/lens.ts";
 import { makeMicroPlaceholder, MICRO_MIN_CHARS, MICRO_SWARM_COUNT, PH_MARK } from "../src/placeholder.ts";
 import { buildBlocks, plan } from "../src/plan.ts";
 import { effectiveHazard } from "../src/run.ts";
-import { buildGen0, extractPinnedConstraints, isExploratoryQuestion, verifySummaryLedger } from "../src/summary.ts";
+import { buildGen0, extractPinnedConstraints, isExploratoryQuestion, skeleton, verifySummaryLedger } from "../src/summary.ts";
 import type { Any } from "../src/util.ts";
 
 describe("v0.10.0 Pillar 1: Information-Theoretic Surprisal Lazy Lens", () => {
@@ -213,5 +214,101 @@ describe("v0.10.0 Pillar 4: Summary Hygiene (G0# Question Filter & Clean Deduped
 		expect(bwrapMatches.length).toBe(2); // command + message once (not 3 duplicate entries!)
 		expect(out).toContain("- [DEAD-END] bash bwrap");
 		expect(out).toContain("- [DEAD-END] bash cargo test");
+	});
+});
+
+describe("v0.10.1 Production Soak Hardening", () => {
+	test("micro-bloat swarm counts and compactly folds 1,001..2,000 char sub-foldMin outputs while keeping >2,000c full placeholders", () => {
+		const mkEntry = (id: string, msg: Any) => ({ sourceEntry: { id, type: "message", message: msg }, messages: [msg] });
+		const entries: Any[] = [];
+		entries.push(mkEntry("u1", { role: "user", content: [{ type: "text", text: "run suite" }], timestamp: 1000 }));
+		// 34 aged outputs of 1,450 chars (in the former 1,001..2,000 dead-zone: tok4 <= 500 foldMin, len > 1000 MIN_FOLD_CHARS)
+		for (let i = 0; i < MICRO_SWARM_COUNT + 4; i++) {
+			const cid = `mid_${i}`;
+			entries.push(mkEntry(`am_${i}`, { role: "assistant", content: [{ type: "toolCall", id: cid, name: "bash", arguments: { command: `probe ${i}` } }], timestamp: 1000 + i * 2 }));
+			entries.push(mkEntry(`tm_${i}`, { role: "toolResult", toolCallId: cid, toolName: "bash", content: [{ type: "text", text: `probe_${i}:\n${"x".repeat(1430)}` }], timestamp: 1001 + i * 2 }));
+		}
+		// 1 normal large output (> 2,000 chars) must still get a multi-line standard placeholder, NOT a 1-line micro stub
+		entries.push(mkEntry("abig", { role: "assistant", content: [{ type: "toolCall", id: "cbig", name: "bash", arguments: { command: "big dump" } }], timestamp: 2000 }));
+		entries.push(mkEntry("tbig", { role: "toolResult", toolCallId: "cbig", toolName: "bash", content: [{ type: "text", text: Array.from({ length: 80 }, (_, i) => `line ${i}: ${"k".repeat(40)}`).join("\n") }], timestamp: 2001 }));
+		entries.push(mkEntry("u2", { role: "user", content: [{ type: "text", text: "t2 " + "z".repeat(80_000) }], timestamp: 5000 }));
+		entries.push(mkEntry("a2", { role: "assistant", content: [{ type: "text", text: "ok" }], timestamp: 5001 }));
+		entries.push(mkEntry("u3", { role: "user", content: [{ type: "text", text: "t3 " + "w".repeat(80_000) }], timestamp: 6000 }));
+		entries.push(mkEntry("a3", { role: "assistant", content: [{ type: "text", text: "done" }], timestamp: 6001 }));
+
+		const out = plan(entries, { model: { contextWindow: 200_000 }, scale: { O: 0, c: 1, measured: true }, law: { pr: { w: 1, r: 0.1, out: 1, cls: "explicit" }, g: 2000, pWarm: 0 }, foldsOnly: true });
+		expect(out).not.toBeNull();
+		const midFolds = out!.f.folds.filter((f) => f.entryId.startsWith("tm_"));
+		expect(midFolds.length).toBeGreaterThanOrEqual(MICRO_SWARM_COUNT);
+		expect(midFolds[0].ph.length).toBeLessThanOrEqual(160);
+		expect(midFolds[0].ph.includes("\n")).toBe(false);
+		const bigFold = out!.f.folds.find((f) => f.entryId === "tbig");
+		expect(bigFold).toBeDefined();
+		expect(bigFold!.ph.includes("\n")).toBe(true);
+	});
+
+	test("decideEdits suppresses competing cold summary production when a ready summary already covers >= 60% of the prefix", () => {
+		const mkEntry = (id: string, msg: Any) => ({ sourceEntry: { id, type: "message", message: msg }, messages: [msg] });
+		const entries: Any[] = [];
+		// 8 large user turns (~32K chars each -> ~10K tokens each, total ~80K tokens)
+		for (let t = 1; t <= 8; t++) {
+			entries.push(mkEntry(`u${t}`, { role: "user", content: [{ type: "text", text: `turn ${t} ` + "a".repeat(32_000) }], timestamp: t * 1000 }));
+			entries.push(mkEntry(`a${t}`, { role: "assistant", content: [{ type: "text", text: `reply ${t} ` + "b".repeat(8_000) }], timestamp: t * 1000 + 500 }));
+		}
+		const mkOpts = (_cutAt?: string, foldsOnly?: boolean, ready?: readonly string[]) => ({
+			o: {
+				model: { contextWindow: 200_000 },
+				scale: { O: 0, c: 1, measured: true },
+				law: { pr: { w: 1, r: 0.1, out: 1, cls: "automatic" as const }, g: 2000, pWarm: 0 },
+				foldsOnly,
+				ready: ready ? [...ready] : undefined,
+			},
+			cal: { O: 0, c: 1, measured: true },
+		});
+		// Without any ready summary, at:"run" cold decision requests producing q.c
+		const dEmpty = decideEdits({ at: "run", justEdited: false, pWarm: 0, entries, ready: [], opts: mkOpts });
+		expect(dEmpty.produce).not.toBeNull();
+		const targetKey = dEmpty.produce!.firstKeptEntryId!;
+		const targetNum = Number(targetKey.slice(1));
+		expect(targetNum).toBeGreaterThanOrEqual(4);
+		// An earlier ready summary at u(targetNum-1) covers >= 75% (>= 60%) of q.c's prefix: at:"run" must NOT spawn a competing summary!
+		const earlierKey = `u${targetNum - 1}`;
+		const dCovered = decideEdits({ at: "run", justEdited: false, pWarm: 0, entries, ready: [{ key: earlierKey, running: false, summaryTokens: 2000 }], opts: mkOpts });
+		expect(dCovered.produce).toBeNull();
+	});
+
+	test("summary hygiene filters Chinese interrogative particles without '?', long A-not-A brainstorming lines, and skeleton ## Errors recon misses", () => {
+		// Real production soak leaks (encoded with ASCII \u escapes)
+		expect(isExploratoryQuestion("check billing, sso \u5417\uff1fagent sso \u4e0d\u80fd\u767b\u9646\u5417")).toBe(true);
+		expect(isExploratoryQuestion("agent sso \u4e0d\u80fd\u7528\u4e48")).toBe(true);
+		// Long (> 96 char) brainstorming sentence whose only PIN_RE substring is inside "\u80fd\u4e0d\u80fd"
+		const longBrainstorm = "\u6211\u7a81\u7136\u5728\u60f3\uff0c\u6211\u4eec\u6709\u51e0\u4e07\u4e2a\u6838\uff0c\u6709\u6ca1\u6709\u7528\u3002\u80fd\u4e0d\u80fd\u7528\u6765\u4f18\u5316\u5b83\uff0c\u7528\u8fd1\u51e0\u5341\u5e74\u7684\u5404\u79cd\u7406\u8bba\u3001\u9876\u4f1a\u8bba\u6587\u3001\u6570\u5b66\u7b49\u4e1c\u897f\u8fdb\u884c\u6df1\u5ea6\u63a2\u7d22\u548c\u7814\u7a76\u5206\u6790\u4e00\u4e0b\uff0c\u987a\u4fbf\u5bf9\u6bd4\u4e0d\u540c\u5b66\u79d1\u7684\u7b97\u6cd5\u6548\u679c\u5e76\u7ed9\u51fa\u4e00\u4e2a\u53ef\u91cf\u5316\u7684\u8bc4\u4f30\u65b9\u6848\u548c\u843d\u5730\u8def\u7ebf\u56fe (extended discussion).";
+		expect(longBrainstorm.length).toBeGreaterThan(96);
+		expect(isExploratoryQuestion(longBrainstorm)).toBe(true);
+		// Polite hard prohibition ("\u522b\u7528") MUST still be preserved!
+		expect(isExploratoryQuestion("\u80fd\u4e0d\u80fd\u522b\u7528 deepseek\uff0c\u6362\u6210 cli/neon?")).toBe(false);
+
+		// skeleton() ## Errors must drop low-signal rg exit-1 recon miss while keeping real fatal errors
+		const mkEntry = (id: string, msg: Any) => ({ sourceEntry: { id, type: "message", message: msg }, messages: [msg] });
+		const blocks = buildBlocks([
+			mkEntry("u1", { role: "user", content: [{ type: "text", text: "inspect repo" }], timestamp: 1000 }),
+			mkEntry("a1", {
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "rg -n 'findGitRoot' src/types.d.ts" } },
+					{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "rg -n 'secret' /root/protected" } },
+					{ type: "toolCall", id: "c3", name: "bash", arguments: { command: "bun test" } },
+				],
+				timestamp: 1001,
+			}),
+			mkEntry("r1", { role: "toolResult", toolCallId: "c1", toolName: "bash", isError: true, content: [{ type: "text", text: "(no output)\nCommand exited with code 1" }], timestamp: 1002 }),
+			mkEntry("r2", { role: "toolResult", toolCallId: "c2", toolName: "bash", isError: true, content: [{ type: "text", text: "rg: /root/protected: Permission denied (os error 13)\nCommand exited with code 2" }], timestamp: 1003 }),
+			mkEntry("r3", { role: "toolResult", toolCallId: "c3", toolName: "bash", isError: true, content: [{ type: "text", text: "TypeError: undefined is not a function\nCommand exited with code 1" }], timestamp: 1004 }),
+		]);
+		const sk = skeleton(blocks, null);
+		const errSec = sk.text.slice(sk.text.indexOf("## Errors"));
+		expect(errSec).not.toContain("findGitRoot");
+		expect(errSec).toContain("Permission denied");
+		expect(errSec).toContain("TypeError");
 	});
 });

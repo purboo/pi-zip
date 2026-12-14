@@ -1119,23 +1119,25 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 	const start: number[] = [];
 	blocks.reduce((acc, b) => ((start[b.idx] = acc), acc + b.tokens), 0);
 	const protectedTurn = (b: Block) => b.userTurn >= userTurns - PROTECT_USER_TURNS + 1;
-	// Pressure-gated Micro-Bloat Swarm detection: only when >= 30 aged/unprotected small outputs (480..1000c) accumulate >= 24KB
-	// do we allow compact 1-line micro-stub folding so marathon/chatter sessions don't leak hundreds of KB of tiny tool results.
+	// Pressure-gated Micro-Bloat Swarm detection: only when >= 30 aged/unprotected sub-foldMin outputs (480..foldMin*4 chars)
+	// accumulate >= 24KB do we allow compact 1-line micro-stub folding so marathon/chatter sessions don't leak hundreds of KB.
+	const microMaxChars = Math.max(1_000, foldMin * 4);
 	let microCount = 0;
 	let microChars = 0;
 	for (const b of blocks) {
 		if (b.kind !== "toolResult" || b.edited || !b.entryId || isRecall(b) || start[b.idx] < head) continue;
 		if (protectedTurn(b) && !(inturnAge > 0 && b.age >= inturnAge)) continue;
 		const len = textOf((b.raw ?? b.msg).content).length;
-		if (len >= MICRO_MIN_CHARS && len <= 1000) {
+		if (len >= MICRO_MIN_CHARS && len <= microMaxChars) {
 			microCount++;
 			microChars += len;
 		}
 	}
 	const microSwarm = microCount >= MICRO_SWARM_COUNT && microChars >= MICRO_SWARM_CHARS;
+	const isMicroBlock = (b: Block) => microSwarm && tok4(textOf((b.raw ?? b.msg).content)) <= foldMin;
 	const addFold = (b: Block, tag: string): boolean => {
 		if (tokOverride.has(b.idx) || recalled.has(handleFor(b.entryId!))) return false;
-		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall, relevance.downstream.get(b.idx), microSwarm);
+		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall, relevance.downstream.get(b.idx), isMicroBlock(b));
 		if (ph === null) return false;
 		const phTok = tokensOf({ ...b.msg, content: [{ type: "text", text: ph }] });
 		if (!(phTok < 0.9 * b.tokens)) return false;
@@ -1164,7 +1166,7 @@ export function preparePlanView(entries: Any[], o: PlanOpts): PreparedPlanView |
 		if (fc.target) return fc.target;
 		const b = blocks[fc.blockIdx];
 		if (!b || !b.entryId) return null;
-		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall, relevance.downstream.get(b.idx), microSwarm);
+		const ph = makePlaceholderFor(b, calls, keepLines, !!o.rereadOnly, o.fileRecall, relevance.downstream.get(b.idx), isMicroBlock(b));
 		if (ph === null) return null;
 		const phTok = tokensOf({ ...b.msg, content: [{ type: "text", text: ph }] });
 		if (!(phTok < 0.9 * b.tokens)) return null;

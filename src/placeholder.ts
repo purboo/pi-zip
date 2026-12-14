@@ -1041,6 +1041,7 @@ export function makePlaceholderFor(b: Block, calls: Calls, keep = 8, noRecall = 
 	const tool = call?.name ?? b.msg.toolName ?? "tool";
 	const args = call ? shortArgs(call.args) : "";
 	const meta: PlaceholderMeta = { at: blockTime(b), turn: b.userTurn, isError: !!b.msg.isError, noRecall, file, downstreamTokens };
-	if (text.length <= MIN_FOLD_CHARS) return micro ? makeMicroPlaceholder(text, tool, args, handleFor(b.entryId), meta) : null;
+	if (micro) return makeMicroPlaceholder(text, tool, args, handleFor(b.entryId), meta);
+	if (text.length <= MIN_FOLD_CHARS) return null;
 	return makePlaceholder(text, tool, args, handleFor(b.entryId), keep, meta);
 }

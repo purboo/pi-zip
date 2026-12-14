@@ -429,6 +429,8 @@ const PIN_POLARITY_STRIP_RE = /\u7981\u6b62|\u4e25\u7981|\u4e0d\u8981|\u522b\u75
 // unless they also contain an explicit hard prohibition/mandate.
 const EXPLORATORY_Q_RE = /(?:[?\uff1f]\s*$)|^(?:should\s+we|can\s+we|could\s+we|would\s+you|do\s+we|is\s+it|are\s+we|what\s+if|\u6211\u4eec)?\s*(?:\u8981\u4e0d\u8981|\u80fd\u4e0d\u80fd|\u662f\u5426|\u53ef\u4ee5\u5417|\u884c\u4e0d\u884c|\u597d\u4e0d\u597d)/i;
 const EXPLORATORY_PHRASE_RE = /\u8981\u4e0d\u8981|\u80fd\u4e0d\u80fd|\u662f\u5426|\u53ef\u4ee5\u5417|\b(?:should\s+we|can\s+we|could\s+we|do\s+we\s+want|what\s+if)\b/i;
+const EXPLORATORY_A_NOT_A_RE = /\u8981\u4e0d\u8981|\u80fd\u4e0d\u80fd/g;
+const EXPLORATORY_PARTICLE_RE = /[\u5417\u4e48\u561b][?\uff1f\s]*$|[\u5417\u4e48][?\uff1f]/;
 const HARD_MANDATE_RE = /\u7981\u6b62|\u4e25\u7981|\u5207\u5fcc|\u7edd\u4e0d|\u7ea2\u7ebf|\u522b\u7528|\u4e0d\u8981\u6539|\u4e0d\u8981\u52a8|\b(?:never|forbid|forbidden|strictly|do not touch|zero[\s-]config)\b/i;
 const LOW_SIGNAL_PROBE_ERR_RE = /^(?:bash\s+)?(?:rg|grep|egrep|fgrep|ls|find|which|test|\[)\b.*(?:\(no output\)|exit(?:ed)?\s+(?:with\s+)?code\s+1\b)/i;
 const FATAL_DEADEND_RE = /\b(?:permission\s+denied|enoent|eacces|enospc|panic|fatal|syntaxerror|typeerror|referenceerror|cannot\s+find|compile|build\s+fail|segfault|bwrap|oom|killed|refused|timeout|rejected)\b/i;
@@ -436,8 +438,15 @@ const FATAL_DEADEND_RE = /\b(?:permission\s+denied|enoent|eacces|enospc|panic|fa
 /** Returns true for exploratory brainstorming questions (e.g. "should we ...?" / "\u80fd\u4e0d\u80fd...?") that aren't hard constraints. */
 export function isExploratoryQuestion(clean: string): boolean {
 	if (HARD_MANDATE_RE.test(clean)) return false;
+	if (EXPLORATORY_PARTICLE_RE.test(clean)) return true;
 	const hasQMark = /[?\uff1f]/.test(clean);
-	if (EXPLORATORY_PHRASE_RE.test(clean) && (hasQMark || clean.length <= 96)) return true;
+	if (EXPLORATORY_PHRASE_RE.test(clean)) {
+		if (hasQMark || clean.length <= 96) return true;
+		// Strip A-not-A phrases ("yao-bu-yao" / "neng-bu-neng") whose substrings match PIN_RE ("bu-yao" / "bu-neng"):
+		// if no genuine constraint keyword remains, treat the whole brainstorming line as exploratory regardless of length.
+		const stripped = clean.replace(EXPLORATORY_A_NOT_A_RE, "");
+		if (!PIN_RE.test(stripped) && !REVOKE_RE.test(stripped)) return true;
+	}
 	if (/[?\uff1f]\s*$/.test(clean) && /^(?:should|can|could|would|do|does|is|are|what|why|how|\u8981\u4e0d\u8981|\u80fd\u4e0d\u80fd|\u662f\u5426|\u6211\u4eec|\u6211\u89c9\u5f97)/i.test(clean)) return true;
 	return EXPLORATORY_Q_RE.test(clean) && EXPLORATORY_PHRASE_RE.test(clean);
 }
@@ -947,8 +956,13 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 				now.push({ handle: handleFor(res.entryId), tool: c.name, args: shortArgs(a, 60, shared), turn: res.userTurn, at: blockTime(res) });
 				nowText.push(resText);
 			}
-			// Drop S1-resolved errors from ## Errors so unresolved/active errors survive BUDGET.errorLines
-			if (res?.msg.isError && !sup.s1.has(res.idx)) errors.push(`- ${c.name} ${shortArgs(a)}: ${clip(resText, 200)}`);
+			// Drop S1-resolved errors and low-signal recon-miss probes (rg/grep/ls exit 1 with no fatal signal) from ## Errors
+			if (res?.msg.isError && !sup.s1.has(res.idx)) {
+				const errBody = `${c.name} ${shortArgs(a)}: ${clip(resText, 200)}`;
+				if (!(LOW_SIGNAL_PROBE_ERR_RE.test(errBody) && !FATAL_DEADEND_RE.test(errBody))) {
+					errors.push(`- ${errBody}`);
+				}
+			}
 		}
 	}
 	// O(N) collapse of S1 error retries, S2 exact repeats, and failed retry bursts to newest/resolving handle with (×N)

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.10.1
+
+- **Micro-Bloat Swarm Dead-Zone Alignment (`src/plan.ts`, `src/placeholder.ts`)**: Aligns micro-bloat swarm counting
+  and compact `<=160c` 1-line stub folding across the full sub-`foldMin` range (`480..foldMin*4` chars, i.e.,
+  `480..2,000` chars) instead of stopping at `1,000` chars, closing the `1,001..2,000` char gap exposed in 34.7h live
+  production soak while preserving rich multi-line placeholders for normal `> foldMin` outputs.
+- **Ready-Summary Overlap Deduplication (`src/core.ts`, `src/run.ts`)**: Prevents spawning redundant speculative
+  background summaries on high-churn system-prompt sessions when an existing ready summary on the same branch head
+  already passes the law (`>= 60%` prefix coverage in `decideEdits`) or already covers `>= 65%` of a speculative cold
+  cut (`startBg`, never blocking emergency `roomWait` compactions).
+- **Summary Hygiene Edge Cases (`src/summary.ts`)**: Filters low-signal `rg`/`grep`/`ls`/`find` exit-1 empty recon
+  probes directly inside `skeleton()`'s `## Errors` section (keeping fatal errors intact), and tightens
+  `isExploratoryQuestion` against trailing interrogative particles without `?` and long A-not-A brainstorming lines
+  while preserving polite hard prohibitions.
+
 ## 0.10.0
 
 - **Information-Theoretic Surprisal Lazy Lens (`src/lens.ts`, `src/placeholder.ts`)**: Upgrades `makeLazyLens` from

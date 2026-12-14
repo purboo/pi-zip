@@ -1472,6 +1472,16 @@ export class Zip implements ZipControl {
 			return false;
 		}
 		if (!room && readyOf(branch, this.mine).some((a) => a.key === key)) return false;
+		// Avoid paying for repeated speculative cold summaries on high-churn system-prompt sessions when a ready summary
+		// on the same branch head already covers >= 65% of this cut's prefix and remains structurally valid on this projection.
+		if (!room && p.sumTrigger === "cold" && p.prefixTokens > 0) {
+			const hasCovering = readyOf(branch, this.mine).some((a) =>
+				!!a.cut?.llmOk
+				&& a.cut.prefixTokens >= 0.65 * p.prefixTokens
+				&& p.blocks.some((b) => b.entryId === a.key),
+			);
+			if (hasCovering) return false;
+		}
 		const controller = new AbortController();
 		const prevSum = p.blocks[0]?.kind === "summary" ? p.blocks[0].tokens : 0;
 		const estUsd = (p.scale.c * Math.max(0, p.prefixTokens - prevSum) * (Number(ctx?.model?.cost?.input) || 0)) / 1e6;
