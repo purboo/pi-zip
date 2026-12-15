@@ -2733,7 +2733,8 @@ describe("a relay keeps the session on one account: metadata.user_id", () => {
 describe("no UI (pi -p, json): the requests and the session of three scenarios hash to a recorded digest", () => {
 	// Warm double-rewrite guard (suppress warm folds when a summary is paying/deferred), non-TUI settle avoiding immediate calls before exit,
 	// and omitting redundant post-compaction pi-zip/rent:0 entries (previous digest: eae5cd5dd4fadc70636e07bf5bdb9ce6).
-	const NOUI_DIGEST = "2d4104a3d4210d2705c71d8839cba820"; // R5_PRINT_DIGEST=1 prints it (0.4.17: 84cd021d14dc3373a1c6261323a64354)
+	// 0.10.2: solvePrefixSuffix returns full v.folds when riskBlocked=true so warm rent accrues all missed foldable tokens (previous digest: 2d4104a3d4210d2705c71d8839cba820).
+	const NOUI_DIGEST = "47fc8323477f25959ec98c262a563a58"; // R5_PRINT_DIGEST=1 prints it (0.4.17: 84cd021d14dc3373a1c6261323a64354)
 	const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 	const shifted = (agoMs: number, prose: number) => {
 		const sm = SessionManager.inMemory(CWD);

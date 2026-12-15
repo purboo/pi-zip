@@ -1386,7 +1386,7 @@ function solvePrefixSuffix(v: PreparedPlanView, law: Law, keep: number): { folds
 		}
 	}
 	const riskBlocked = bestJ <= 0;
-	if (bestUseBase || !bestChosen) return { folds: v.folds, ctxAfterFolds: v.ctxAfterFolds, riskBlocked };
+	if (riskBlocked || bestUseBase || !bestChosen) return { folds: v.folds, ctxAfterFolds: v.ctxAfterFolds, riskBlocked };
 	// All selected candidates are already materialized with exact saveEst === entryTokens - phTokens -> D_returned === D_scored identically!
 	const outFolds = bestChosen.map((i) => cands[i].target!);
 	return { folds: outFolds, ctxAfterFolds: ctxEst - bestSave, riskBlocked };
@@ -1435,7 +1435,22 @@ export function pricePrepared(v: PreparedPlanView | null, o: PlanOpts): { f: Pla
 		return gate("summary", X, Sr, null, call, Sr, undefined, undefined, false, blocks[k].entryId ?? undefined)
 			&& gate("plan", real(ctxEst), real(ctxAfterFolds - pre[k] + S(pre[k])), room, call, real(ctxAfterFolds - pre[k] + S(pre[k])), undefined, true);
 	};
-	const paying = cuts.slice(first).find(gateCut);
+	let paying = cuts.slice(first).find(gateCut);
+	// Room-pressure summary rescue (B >= room): on very low cache-read ratios (e.g. r = 0.05), the standalone
+	// room=null summary gate can reject every cut even when the full plan (pricing both the summary call and
+	// Pi-compaction avoidance credit eta) is strictly profitable (Phi_plan >= 1). Check the exact A2 marginal
+	// condition at room (B - keptFoldsSaved -> afterR) so both MP (P-monotonicity) and A2 hold unconditionally.
+	if (paying === undefined && atRoomUnedited) {
+		paying = cuts.slice(first).find((k) => {
+			const bSum = c * pre[k], sSum = c * S(pre[k]);
+			if (bSum < 2 * sSum) return false;
+			const call = cutCall(k), afterR = real(ctxAfterFolds - pre[k] + S(pre[k]));
+			const keptSave = c * folds.reduce((n, t) => ((blockIdxByEntryId.get(t.entryId) ?? -1) >= k ? n + t.entryTokens - t.phTokens : n), 0);
+			if (!lawTerms(real(ctxEst) - keptSave, afterR, law.pWarm, room, law.pr, law.g, call, afterR, o.keep, h, burstQ0, law.tiers).ok) return false;
+			gate("summary", bSum, sSum, null, call, sSum, undefined, undefined, false, blocks[k].entryId ?? undefined);
+			return gate("plan", real(ctxEst), afterR, room, call, afterR, undefined, true);
+		});
+	}
 	// NA-safe Sweep-Line NCut + Structural semantic cut snapping strictly inside [paying, semMax] (A(k) <= coldCap, Phi >= 1)
 	let prodCut = paying;
 	const semMaxPre = paying !== undefined ? pre[paying] + 0.30 * coldCap : pre[cuts[first]] + 0.30 * coldCap;

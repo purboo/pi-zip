@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { decideEdits } from "../src/core.ts";
+import { decideEdits, decideTurnEnd } from "../src/core.ts";
 import { applyLazyLens, LENS_MARK, makeLazyLens } from "../src/lens.ts";
 import { makeMicroPlaceholder, MICRO_MIN_CHARS, MICRO_SWARM_COUNT, PH_MARK } from "../src/placeholder.ts";
 import { buildBlocks, plan } from "../src/plan.ts";
@@ -310,5 +310,101 @@ describe("v0.10.1 Production Soak Hardening", () => {
 		expect(errSec).not.toContain("findGitRoot");
 		expect(errSec).toContain("Permission denied");
 		expect(errSec).toContain("TypeError");
+	});
+});
+
+describe("v0.10.2 Low-r Room Rescue & riskBlocked Rent Accounting", () => {
+	const mkEntry = (id: string, msg: Any) => ({ sourceEntry: { id, type: "message", message: msg }, messages: [msg] });
+	const buildLowRSession = () => {
+		const entries: Any[] = [];
+		// 4 older turns (~85K tokens prose + ~30K tokens foldable tool outputs) before 2 protected turns (~85K tokens)
+		for (let t = 1; t <= 4; t++) {
+			entries.push(mkEntry(`u${t}`, { role: "user", content: [{ type: "text", text: `turn ${t} task` }], timestamp: t * 10_000 }));
+			for (let j = 0; j < 6; j++) {
+				const cid = `c_${t}_${j}`;
+				entries.push(mkEntry(`a_${t}_${j}`, {
+					role: "assistant",
+					content: [
+						{ type: "text", text: `reasoning ${t}.${j} ` + "p".repeat(14_000) },
+						{ type: "toolCall", id: cid, name: "bash", arguments: { command: `step ${t} ${j}` } },
+					],
+					timestamp: t * 10_000 + j * 100,
+				}));
+				entries.push(mkEntry(`r_${t}_${j}`, {
+					role: "toolResult",
+					toolCallId: cid,
+					toolName: "bash",
+					content: [{ type: "text", text: `output_${t}_${j}:\n` + "o".repeat(5_200) }],
+					timestamp: t * 10_000 + j * 100 + 50,
+				}));
+			}
+		}
+		// 2 protected turns (~85K tokens total) -> total ~200K tokens
+		entries.push(mkEntry("u5", { role: "user", content: [{ type: "text", text: "protected turn 5" }], timestamp: 50_000 }));
+		entries.push(mkEntry("a5", { role: "assistant", content: [{ type: "text", text: "work5 " + "q".repeat(120_000) }], timestamp: 50_500 }));
+		entries.push(mkEntry("u6", { role: "user", content: [{ type: "text", text: "protected turn 6" }], timestamp: 60_000 }));
+		entries.push(mkEntry("a6", { role: "assistant", content: [{ type: "text", text: "work6 " + "r".repeat(220_000) }], timestamp: 60_500 }));
+		return entries;
+	};
+
+	test("riskBlocked=true returns full v.folds so decideEdits accrues full missed fold savings into rentNext", () => {
+		const entries = buildLowRSession();
+		const pr = { w: 1, r: 0.05, input: 1, out: 5, cls: "automatic" as const };
+		const model = { contextWindow: 272_000 };
+		const cal = { O: 0, c: 1, real: 0, est: 0, source: "default" as const, oSource: "default" as const };
+		const qWarm = plan(entries, { cwd: ".", model, reserve: 16_384, scale: cal, law: { pr, g: 1_400, pWarm: 1, h: 0.0164 } });
+		const qCold = plan(entries, { cwd: ".", model, reserve: 16_384, scale: cal, law: { pr, g: 1_400, pWarm: 0, h: 0.0164 } });
+		expect(qWarm).not.toBeNull();
+		expect(qWarm!.f.riskBlocked).toBe(true);
+		// Must retain the full foldable set rather than collapsing to a 1-item tail fragment
+		expect(qWarm!.f.folds.length).toBe(qCold!.f.folds.length);
+		expect(qWarm!.f.folds.length).toBeGreaterThanOrEqual(20);
+		const d = decideEdits({
+			at: "turn_end", justEdited: false, pWarm: 1, entries, ready: [],
+			opts: (_c, foldsOnly, ready) => ({
+				o: { cwd: ".", model, reserve: 16_384, scale: cal, rent: 0, law: { pr, g: 1_400, pWarm: 1, h: 0.0164 }, foldsOnly, ready: ready ? [...ready] : undefined },
+				cal,
+			}),
+		});
+		expect(d.p).toBeNull();
+		// Full missed fold savings (~28K tokens) accrue into rentNext (not collapsed to ~200 tokens)
+		expect(d.rentNext).toBeGreaterThan(20_000);
+	});
+
+	test("low-r room-pressure rescue triggers at room while staying P-monotone and LW-sound", () => {
+		const entries = buildLowRSession();
+		const pr = { w: 1, r: 0.05, input: 1, out: 5, cls: "automatic" as const };
+		const model = { contextWindow: 272_000 }; // room = 247,424
+		const mkOpts = (O: number, pWarm: number) => (_c?: string, foldsOnly?: boolean, ready?: readonly string[]) => {
+			const cal = { O, c: 1, real: 0, est: 0, source: "default" as const, oSource: "default" as const };
+			return {
+				o: { cwd: ".", model, reserve: 16_384, scale: cal, rent: 0, trace: [] as Any[], law: { pr, g: 1_400, pWarm, h: 0.0164 }, foldsOnly, ready: ready ? [...ready] : undefined },
+				cal,
+			};
+		};
+
+		// 1. Below room (~200K): warm summary does not pay yet (normal economic hold)
+		const dMid = decideTurnEnd({ failed: false, justEdited: false, pWarm: 1, ready: [], entries, opts: mkOpts(0, 1), q90Ms: () => 30_000, reqMs: 12_000, turnReqs: 30 });
+		expect(dMid.room).toBeNull();
+		expect(dMid.produce).toBeNull();
+
+		// 2. At room (~249K >= 247.4K): room rescue finds the profitable full-plan cut even though standalone summary Phi<1
+		const dRoom = decideTurnEnd({ failed: false, justEdited: false, pWarm: 1, ready: [], entries, opts: mkOpts(49_000, 1), q90Ms: () => 30_000, reqMs: 12_000, turnReqs: 30 });
+		expect(dRoom.room).not.toBeNull();
+		expect(dRoom.room!.firstKeptEntryId).toBe("u5");
+
+		// 3. LW & MP verification across P grid at room: trace has summary immediately before accepted cut plan, monotone in P
+		for (const p of [0, 0.25, 0.5, 0.75, 1]) {
+			const { o } = mkOpts(49_000, p)();
+			const q = plan(entries, o);
+			expect(q?.c).not.toBeNull();
+			expect(q!.c!.firstKeptEntryId).toBe("u5");
+			const last = o.trace[o.trace.length - 1];
+			const prev = o.trace[o.trace.length - 2];
+			expect(last.where).toBe("plan");
+			expect(last.cut).toBe(true);
+			expect(last.ok).toBe(true);
+			expect(prev.where).toBe("summary");
+		}
 	});
 });

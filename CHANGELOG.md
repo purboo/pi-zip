@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.2
+
+- **Low-`r` Room-Pressure Summary Rescue (`src/plan.ts`)**: When unedited context reaches Pi's compaction room
+  (`B >= room`) on very high cache-discount models (e.g., `r = 0.05` / 20x discount), the standalone `room = null`
+  summary gate (`eta = 0`) could reject every cut even while the whole-plan room gate (pricing both the summary LLM
+  call and Pi-compaction avoidance credit `eta`) was strictly profitable (`Phi_plan >= 1`), risking fallback to Pi's
+  lossy compaction. Adds a room-pressure rescue that verifies the exact `A2` marginal summary condition at room
+  (`B - keptFoldsSaved -> afterR`) and records the paired `summary` + `plan` trace steps, preserving `LW`, `A2`, `NA`,
+  and `P`-monotonicity (`MP`) unconditionally.
+- **`riskBlocked` Rent Accounting Fix (`src/plan.ts`)**: When `solvePrefixSuffix()` marks `riskBlocked = true`
+  (`bestJ <= 0`), returns the full base foldable set `v.folds` instead of a less-negative 1-item tail fragment so
+  `core.ts` accrues all missed foldable tokens into `rentNext` (preventing ~160x rent undercounting on long warm runs)
+  while keeping `selectPlan()` edit blocking unchanged.
+
 ## 0.10.1
 
 - **Micro-Bloat Swarm Dead-Zone Alignment (`src/plan.ts`, `src/placeholder.ts`)**: Aligns micro-bloat swarm counting
