@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.3
+
+- Recognize inverse and JSON-escaped rejections of reasoning effort `none`. Reuse the existing bounded `low` retry and per-process provider/model preference. Do not repeat explicit safety blocks.
+- Keep provider diagnostics to one short line in fallback summaries, leaving space for the request and evidence ledger. Preserve the diagnostic in `llmError`.
+- Record `narrativeMode` (`fresh`, `carried`, `skeleton`) and, on failure, `failureKind` on new cuts and in summary ledger events. Distinguish rate limits, input overflow and output caps. No planner threshold changes.
+
 ## 0.10.2
 
 - **Low-`r` Room-Pressure Summary Rescue (`src/plan.ts`)**: When unedited context reaches Pi's compaction room

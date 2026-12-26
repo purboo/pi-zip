@@ -915,6 +915,8 @@ export interface Cut {
 	summaryTokens: number;
 	llmOk: boolean;
 	llmError: string | null;
+	narrativeMode?: "fresh" | "carried" | "skeleton";
+	failureKind?: "policy" | "rate_limit" | "effort" | "context_overflow" | "output_cap" | "aborted" | "other";
 	costUsd: number; // what the narrative model call cost (0 when unknown)
 	usage?: Any;
 	ms: number; // total production time (the narrative model call included)

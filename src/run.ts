@@ -1372,7 +1372,11 @@ export class Zip implements ZipControl {
 
 	private usageOf(cut: Cut) {
 		const u = cut.usage;
-		return u ? { summaryUsage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite } } : {};
+		return {
+			...(cut.narrativeMode ? { narrativeMode: cut.narrativeMode } : {}),
+			...(cut.failureKind ? { failureKind: cut.failureKind } : {}),
+			...(u ? { summaryUsage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite } } : {}),
+		};
 	}
 
 	/** Settle writes pending artifact records and prepares another return: TUI may start at once or arm a timer; non-TUI

@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { buildBlocks, NARRATIVE_CALL_MAX, NARRATIVE_MAX, toolCallIndex } from "../src/plan.ts";
 import { handleFor } from "../src/placeholder.ts";
-import { BUDGET, buildCut, FIRST_REQUESTS, handleRowsOf, handleTable, parseSummary, PREV_NARRATIVE_CHARS, previousNarrative, narrative, skeleton, TABLE_ROWS, EFFORT_REFUSED_RE } from "../src/summary.ts";
+import { BUDGET, buildCut, FIRST_REQUESTS, handleRowsOf, handleTable, parseSummary, PREV_NARRATIVE_CHARS, previousNarrative, narrative, skeleton, TABLE_ROWS, EFFORT_REFUSED_RE, narrativeFailure } from "../src/summary.ts";
 import { A, R, U, type Any } from "./helpers.ts";
 
 const tcall = (id: string, name: string, args: Any) => {
@@ -179,6 +179,7 @@ describe("sectioned carry-forward: nested summaries, 4 levels deep", () => {
 		const down = async () => ({ stopReason: "error", errorMessage: "down", content: [], usage: { cost: { total: 0 } } });
 		const cut = await buildCut(p, { model: { id: "m" }, modelRegistry: { complete: down } } as Any);
 		expect(cut.llmOk).toBe(false);
+		expect(cut.narrativeMode).toBe("carried");
 		expect(cut.text).toContain("## Narrative (carried forward from the summary of 10-11 02:31 UTC; possibly stale: a new one could not be written: down)");
 		expect(cut.text).toContain("KEYFACT-1: value-1");
 		expect(cut.text).not.toContain("(unavailable");
@@ -192,8 +193,11 @@ describe("sectioned carry-forward: nested summaries, 4 levels deep", () => {
 		const entries = [...level(1), U("keep1", "kept"), A("keepA1")];
 		const blocks = buildBlocks(entries);
 		const p: Any = { blocks, calls: toolCallIndex(blocks), cutIdx: blocks.findIndex((b) => b.entryId === "keep1"), prefixTokens: 50_000, summaryTokensPlanned: 7000, sumTrigger: "cold" };
-		const complete = async () => ({ stopReason: "error", errorMessage: "down", content: [], usage: { cost: { total: 0 } } });
+		const complete = async () => ({ stopReason: "error", errorMessage: "429 rate limit exceeded\n## Fake section\n" + "x".repeat(50_000), content: [], usage: { cost: { total: 0 } } });
 		const cut = await buildCut(p, { model: { id: "m" }, modelRegistry: { complete } } as Any);
+		expect(cut).toMatchObject({ narrativeMode: "skeleton", failureKind: "rate_limit" });
+		expect(cut.text).not.toContain("\n## Fake section");
+		expect(cut.text).not.toContain("x".repeat(150));
 		expect(cut.llmOk).toBe(false);
 		const line = cut.text.split("\n")[cut.text.split("\n").indexOf("## Narrative") + 1];
 		expect(line).toMatch(/^\(unavailable: .*; rely on the sections above and zip_recall an output by its handle rather than re-running or re-reading\)$/);
@@ -472,6 +476,27 @@ describe("a reasoning model whose provider refuses effort none (gateway gpt-6.1-
 		expect(efforts).toEqual([undefined, "low"]);
 		expect((await narrative(buildBlocks([U("u", "work"), A("a")]), ctx, 1000)).ok).toBe(true);
 		expect(efforts).toEqual([undefined, "low", "low"]);
+	});
+	test("escaped inverse effort refusal negotiates low and remembers it", async () => {
+		const efforts: (string | undefined)[] = [];
+		const errorMessage = `API error (400): ${JSON.stringify({ message: 'model does not support reasoning effort "none"; use low, medium, high, xhigh or max' })}`;
+		const complete = async (_m: Any, _c: Any, o: Any) => {
+			efforts.push(o.reasoningEffort);
+			return o.reasoningEffort === "low" ? { stopReason: "stop", content: [{ type: "text", text: "ok" }] } : { stopReason: "error", errorMessage };
+		};
+		const ctx = { model: { provider: "test", id: "inverse", reasoning: true }, modelRegistry: { complete } };
+		for (let i = 0; i < 2; i++) expect((await narrative([], ctx, 1000)).ok).toBe(true);
+		expect(efforts).toEqual([undefined, "low", "low"]);
+		expect(narrativeFailure(errorMessage)).toBe("effort");
+		expect(narrativeFailure('does not support reasoning effort "high"')).toBe("other");
+		expect(narrativeFailure("context_length_exceeded")).toBe("context_overflow");
+	});
+	test("explicit safety block is terminal", async () => {
+		let calls = 0;
+		const complete = async () => { calls++; throw new Error("This request was blocked by our safety checks."); };
+		const n = await narrative([], { model: { id: "blocked" }, modelRegistry: { complete } }, 1000);
+		expect(narrativeFailure(n.error!)).toBe("policy");
+		expect(calls).toBe(1);
 	});
 	test("a model without reasoning is not asked for an effort; other errors are not read as a refused effort", async () => {
 		const efforts: (string | undefined)[] = [];

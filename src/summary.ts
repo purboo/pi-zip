@@ -8,7 +8,7 @@ import { type FileRecall, fileRecallHow } from "./recallfile.ts";
 import { type Any, clamp, clip, envInt, fmtWhen, textOf, tok4 } from "./util.ts";
 
 export const SUMMARY_MARK = "[summary of earlier conversation by pi-zip]";
-const POLICY_BLOCK_RE = /violate|terms of service|usage polic|content polic|acceptable use/i;
+const POLICY_BLOCK_RE = /violate|terms of service|usage polic|content polic|acceptable use|blocked by (?:our |the )?safety (?:checks?|content|filters?|systems?)/i;
 const CAP_ERR = "narrative hit the token cap";
 const NARRATIVE_SYSTEM =
 	"You are a context summarization assistant. Read the conversation and write ONLY the requested summary sections. " +
@@ -1127,7 +1127,17 @@ export interface Narrative {
 /** A reasoning model whose provider refuses a request without reasoning (pi-ai sends effort "none" when none is asked for; gateway
  *  gpt-6.1-sol answers "'none' is not supported ... Supported values are: 'low', ..."). Pi's own compaction passes the session's
  *  thinking level and never meets it. */
-export const EFFORT_REFUSED_RE = /(?:'none'|"none"|reasoning|effort)[^\n]{0,80}not supported|unsupported[^\n]{0,60}(?:reasoning|effort)/i;
+export const EFFORT_REFUSED_RE = /(?:'none'|"none"|reasoning|effort)[^\n]{0,80}not supported|unsupported[^\n]{0,60}(?:reasoning|effort)|(?:does not|doesn't|cannot) support\s+reasoning[ _-]effort\s*[:=]?\s*\\?["']?none\b/i;
+
+export function narrativeFailure(error: string) {
+	if (POLICY_BLOCK_RE.test(error)) return "policy";
+	if (/\b429\b|rate[_ -]?limit/i.test(error)) return "rate_limit";
+	if (EFFORT_REFUSED_RE.test(error)) return "effort";
+	if (/context[_ -]length[_ -]exceeded|maximum context length|prompt (?:is )?too long|context[_ -]overflow/i.test(error)) return "context_overflow";
+	if (error === CAP_ERR) return "output_cap";
+	if (/aborted|aborterror/i.test(error)) return "aborted";
+	return "other";
+}
 const lowEffort = new Set<string>(); // provider/model keys that need an explicit effort: the next narrative asks for "low" at once
 
 /**
@@ -1272,11 +1282,13 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, ti
 	// Hard narrative char cap <= B_NARR_CHARS (10,000) and total summary cap <= SUMMARY_HARD_CHARS (28,000)
 	const tableChars = table ? table.length + 1 : 0;
 	const narrMaxChars = Math.max(800, Math.min(B_NARR_CHARS, nb * 6, SUMMARY_HARD_CHARS - sk.text.length - tableChars - 80));
+	// Provider diagnostics must not crowd out the ledger or introduce fake section headers.
+	const why = clip((nar.error ?? "n/a").replace(/\s+/g, " "), 120);
 	// a narrative over its budget keeps its head and its tail (the key facts come last), not just its head
 	if (nar.ok && nar.text) text += `\n## Narrative (model-written)\n${excerpt(nar.text, narrMaxChars, Math.floor(narrMaxChars / 3))}`;
 	// no new narrative: the previous one is carried whole (up to the narrative's own budget), marked as possibly stale, with its time
-	else if (prevNarr) text += `\n${narrCarriedHead(prevNarr.at, clip(nar.error ?? "n/a", 120))}\n${excerpt(prevNarr.text, narrMaxChars, Math.floor(narrMaxChars / 4))}`;
-	else text += `\n## Narrative\n(unavailable: ${nar.error ?? "n/a"}; rely on the sections above and ${how} rather than re-running or re-reading)`;
+	else if (prevNarr) text += `\n${narrCarriedHead(prevNarr.at, why)}\n${excerpt(prevNarr.text, narrMaxChars, Math.floor(narrMaxChars / 4))}`;
+	else text += `\n## Narrative\n(unavailable: ${why}; rely on the sections above and ${how} rather than re-running or re-reading)`;
 	// Track C-1: Closed-Loop Verifiable State Ledger gate ensures LLM narrative never drops active constraints, revocations, or dead-ends
 	const ledgerBudget = Math.max(0, Math.min(1_200, SUMMARY_HARD_CHARS - text.length - tableChars - 40));
 	if (ledgerBudget >= 120 && (sk.gen0.active.length > 0 || sk.gen0.revocations.length > 0 || sk.deadEnds.length > 0)) {
@@ -1292,6 +1304,8 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, ti
 		summaryTokens: tok4(text),
 		llmOk: nar.ok,
 		llmError: nar.error ?? null,
+		narrativeMode: nar.ok ? "fresh" : prevNarr ? "carried" : "skeleton",
+		...(!nar.ok ? { failureKind: narrativeFailure(nar.error ?? "") } : {}),
 		costUsd: nar.costUsd,
 		usage: nar.usage,
 		ms: Math.round(performance.now() - t0),
