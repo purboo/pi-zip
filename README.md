@@ -122,9 +122,12 @@ zip_recall({ handles: ["k3f9a0x1qz", "m2b7c4d8ww"] })
 zip_recall({ handle: "k3f9a0x1qz", grep: "ERROR|FAIL" })
 zip_recall({ handle: "k3f9a0x1qz", range: "120-240" })
 zip_recall({ grep: "ECONNREFUSED" })     // no handle: searches every earlier tool output
+zip_recall({ requests: "build owner|release date" }) // earlier user statements on this branch
 ```
 
-Recall is exact, paged and also reaches outputs from before a summary or compaction. When a tool allowlist hides `zip_recall`, the same originals are written on demand to files under `~/.cache/pi-zip/recall/` for `read`, `grep` or `bash`. Paging, search rules, recall files and their privacy are in [docs/details.md](https://github.com/purboo/pi-zip/blob/master/docs/details.md#recall).
+`requests` searches prior user messages, not tool outputs. It returns historical quotes, newest first, so the model can check what you actually said even when the summary left it out. No new database or configuration is needed. This requires the `zip_recall` tool and the original entries on the current branch. A search result is not a guarantee that a statement still applies.
+
+Recall of tool outputs is exact, paged and also reaches outputs from before a summary or compaction. When a tool allowlist hides `zip_recall`, the same originals are written on demand to files under `~/.cache/pi-zip/recall/` for `read`, `grep` or `bash`. Paging, search rules, recall files and their privacy are in [docs/details.md](https://github.com/purboo/pi-zip/blob/master/docs/details.md#recall).
 
 ## With other extensions
 

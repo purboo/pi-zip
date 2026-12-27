@@ -81,12 +81,24 @@ const updates = (n: number) => {
 
 // Deliberately outside the two-slot working set. No canaries are repeated. Report
 // both survival and the cost to recency rather than treating a saturated cache as a pass.
-const overflowFacts = ["The western hub is Aspen.", "Release number 4.93.6 is signed.", "The license is EPL-2.0.", "Allocator: scarlet pool.", "Cross checks ran on Thursday.", "The retry budget is 310 ms."];
+export const overflowFacts = ["The western hub is Aspen.", "Release number 4.93.6 is signed.", "The license is EPL-2.0.", "Allocator: scarlet pool.", "Cross checks ran on Thursday.", "The retry budget is 310 ms."];
 const chatter = (n: number) => [
 	`Batch ${n} arrived in the warehouse.`, `Refresh the job queue for group ${n}.`,
 	`We received ${n + 14} confirmations.`, `Which changes landed in build ${n}?`,
 	`Compare the next run with sample ${n}.`, `Compute the last ${n + 10} deltas.`,
 ];
+
+// Shared wire fixture. The held-back last prompt and pre-existing summary are not events.
+export function overflowRequests(n: number) {
+	return [...(n === 6 ? overflowFacts : []), ...chatter(n)];
+}
+
+export function roundEvidence(n: number) {
+	return {
+		path: n === 7 ? "warehouse/receipt.txt" : `samples/r${n}.txt`,
+		output: `batch ${n}\n` + "canary throughput: 728 items/second\n".repeat(150),
+	};
+}
 
 type Scenario = "policy" | "pressure" | "updates" | "overflow";
 export async function chain(scenario: Scenario, generations = 100) {
@@ -101,15 +113,15 @@ export async function chain(scenario: Scenario, generations = 100) {
 			const m = { timestamp, ...message };
 			entries.push({ sourceEntry: { type: "message", id, message: m }, messages: [m] });
 		}
-		const requests = scenario === "overflow" ? [...(n === 6 ? overflowFacts : []), ...chatter(n)]
+		const requests = scenario === "overflow" ? overflowRequests(n)
 			: scenario === "updates" ? updates(n) : event(n, pressure);
 		requests.forEach((content, i) => {
 			add(`u${n}-${i}`, { role: "user", content });
 			add(`a${n}-${i}`, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Acknowledged." }] });
 		});
-		const path = n === 7 ? "warehouse/receipt.txt" : `samples/r${n}.txt`;
+		const { path, output } = roundEvidence(n);
 		add(`call${n}`, { role: "assistant", content: [{ type: "toolCall", id: `c${n}`, name: "read", arguments: { path } }] });
-		add(`result${n}`, { role: "toolResult", toolName: "read", toolCallId: `c${n}`, content: [{ type: "text", text: `batch ${n}\n` + "canary throughput: 728 items/second\n".repeat(150) }] });
+		add(`result${n}`, { role: "toolResult", toolName: "read", toolCallId: `c${n}`, content: [{ type: "text", text: output }] });
 		add(`keep${n}`, { role: "user", content: "Continue." });
 		const blocks = buildBlocks(entries);
 		const prefixTokens = blocks.slice(0, -1).reduce((s, b) => s + b.tokens, 0);

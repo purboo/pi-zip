@@ -53,4 +53,34 @@ Mean serialized lengths across the 400 cuts were 8,561 and 8,617 UTF-16 code uni
 
 **Known limit:** in overflow the first four older facts disappear at generation 21, even with the prototype. The next experiment should recover exact, branch-scoped evidence on demand without increasing the summary budget. Test with reformulations, ambiguous matches, explicit withdrawal, and absent answers; charge the retrieval tokens and false positives, not just the hit rate.
 
+## Paired recovery experiment (after the survival prototype)
+
+This is a separate experiment from the 100-cut table above. It measures a fixed retrieval policy over archived **user statements**, not the general quality of either extension, tool-output recall, real compression scheduling, or total cost. No external code runs in the default tests. To include the actual [billion-context](https://www.npmjs.com/package/billion-context/v/0.1.219) kernel and proxy handlers, install the pinned version in a scratch directory. The adapter depends on internal module names and checks the version; it must be reviewed for a new release. Tested with Node 26 and Bun 1.4.2.
+
+```sh
+D=$(mktemp -d)
+npm install --prefix "$D" --ignore-scripts --no-audit --no-fund billion-context@0.1.219
+BC="$D/node_modules/billion-context"
+bun bench/recovery.ts --bc="$BC" --out="$D/report"
+bun test test/recovery.test.ts
+# Optional and billable: sends synthetic data to a configured model via Pi.
+bun bench/recovery.ts --bc="$BC" --reader=provider/model --out="$D/reader"
+bun bench/recovery-live.ts provider/model
+```
+
+`--only=overflow`, `--only=changes` or `--only=churn` restricts the paired run. Each scenario writes raw views, queries, tool returns and scores to JSON with `--out`. The two arms get the same user statements, acknowledgements and read traffic for 100 rounds, **20 forced cuts** of five rounds each, and identical neutral narrative text. The five-round blocks exceed BC's minimum range size. Pi uses native tool-call/result structures, BC uses core messages with textual read labels and tool text. Each has an unscored held-back tail to allow compaction. Pi's `buildCut` merges the previous view; BC's `processTurn` plus `executeAnthropicProxyTool` creates 20 active blocks. The adapter checks actual coverage, includes the retained first-user anchor in the BC view, and verifies independent recovery via `decompress(full:true)` for every block. It runs with a temporary home, sessions directory and temp directory. No BC backend, subagents, network proxy or scheduling loop is used. A capable writer could itself retain more facts in either arm.
+
+For each probe give one fixed query to the registered `zip_recall` tool or BC's `search_context` using its normal limit (5). The retrieval score requires the **whole expected quotation** in that probe's own result. `partial` candidates are evidence, not automatically active decisions. For each arm a fresh reader sees the whole final view and all that scenario's primary questions and search results together, capped at 1,600 code units per result. The reader receives neither labels nor expected answers. It can use adjacent evidence from another question; its score is separate from individual snippet hits. No further tool calls are allowed. The additional wide BC pass on churn uses limit 20 and the full returns **without** the cap. Expanded scores do not include the default pass. The six rephrased queries and churn's alternate subject-only queries are offline retrieval checks, not additional reader questions.
+
+| Scenario | Full quote in own default result: zip / BC | Reader answers: zip / BC | View + returned chars: zip / BC |
+|---|---:|---:|---:|
+| Six overflow facts + three unknowns | 6/6 / 6/6 | 9/9 / 9/9 | 9,756 + 1,444 / 2,474 + 3,932 |
+| Changes, withdrawal, scope and three unknowns | 7/7 / 7/7 | 10/10 / 10/10 | 9,768 + 2,180 / 2,474 + 11,940 |
+| 16 revisions of six subjects, two renamed fields, two unknowns | 6/6 / 0/6 | 8/8 / 2/8 | 9,784 + 5,840 / 2,474 + 12,349 |
+| Churn, BC wide only | - / 5/6 | - / 8/8 | - / 2,474 + 37,236 |
+
+GPT-6.3 Astra and Gemini 4 Neon Low independently gave the same scores on these development fixtures. BC recovered **every** target from its full archive. Default search surfaced older versions on churn; it did not lose those records. A wider search let the reader recover all answers, including one from neighboring evidence. On the six rephrased overflow queries BC led **4/6 vs 3/6**. BC's initial view was smaller in all three scenarios. The numbers count UTF-16 code units of the view and tool returns, not system prompts, JSON framing, prices, tokens, tool choice or latency. In particular, cheaper retrieval alone does not imply a cheaper conversation.
+
+`recovery-live.ts` separately runs the local pi-zip code in actual Pi sessions with the terminal state rehydrated from a **100-cut** synthetic chain. It rewrites handles for the new entry IDs, checks that four answers are absent, and permits only `zip_recall`. The model chooses its own lookups. In a smoke test, both models got six values and one unknown right. Astra made two tool calls (one run had a tool error and recovered; another had no errors), Neon made three. These are individual observations, not a BC comparison. Repeated model runs, naturally triggered cuts, mixed-language sessions and a held-out set are still needed.
+
 Design references: [LongMemEval](https://arxiv.org/abs/2410.10813) separates updates, temporal reasoning, and abstention; [LoCoMo](https://arxiv.org/abs/2402.17753) motivates tracking event histories; [Lost in the Middle](https://arxiv.org/abs/2307.03172) motivates checking the reader separately. No published datasets or scores are reused here.

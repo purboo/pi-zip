@@ -1071,8 +1071,11 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 				`To use what an output said, ${fileRecallHow(file)}${file.grep || file.bash ? ` (grep over ${file.dir} searches every earlier output)` : ""} rather than re-running or re-reading (results may differ). Folded blocks later in the conversation work the same way.`
 		: `Covers ${prefix.length} earlier messages. Their tool outputs are no longer in your context but are kept exactly: the 10-character code next to a command, file or call below is its handle. ` +
 				`To use what an output said, ${RECALL_TOOL} it (grep/range for a part; grep alone searches every earlier output) rather than re-running or re-reading (results may differ). Folded blocks later in the conversation work the same way.`;
-	const fixedChars = SUMMARY_MARK.length + introLine.length + 420; // headings + omitted-marker overhead so sk.text stays <= B_SKEL_CHARS
+	const requestHint = file ? "" : ` To check missing user statements: ${RECALL_TOOL}({requests:"keywords"}) on this branch.`;
 	const sumLen = (xs: string[]) => xs.reduce((a, s) => a + s.length + 1, 0);
+	// Reserve the hint before water filling if even the minimum allocation could omit a request.
+	const hintCost = muFull.omitted || sumLen(muFull.lines) > 1000 ? requestHint.length : 0;
+	const fixedChars = SUMMARY_MARK.length + introLine.length + hintCost + 420; // headings + omitted-marker overhead
 	const prevHandles = handleRowsOf(previous).length;
 	const entDemand = Math.min(BUDGET.entities, Math.max(200, (now.length + prevHandles) * 45 + sumLen(prev.entities.items)));
 	const idxDemand = Math.min(INDEX_TOKENS * 4, Math.max(200, (now.length + prevHandles) * 70));
@@ -1101,7 +1104,7 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 		out.push(GEN0_HEAD);
 		out.push(...gen0.items);
 	}
-	out.push(introLine);
+	out.push(mu.omitted ? introLine + requestHint : introLine);
 	if (gen0.revocations.length > 0) {
 		out.push(REVOKES_HEAD);
 		out.push(...gen0.revocations);

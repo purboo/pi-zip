@@ -5,7 +5,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { handleFor, RECALL_TOOL, shortArgs } from "./placeholder.ts";
 import { commandRecallHandles, parseRecallPath } from "./recallfile.ts";
 import { measure, recallCallLine, recallResultLines, type RecallSectionInfo } from "./ui.ts";
-import { type Any, clamp, clip, textOf } from "./util.ts";
+import { type Any, clamp, clip, safeSlice, textOf } from "./util.ts";
 
 const RECALL_PAGE_CHARS = 20_000; // default page
 const SEARCH_PAGE_CHARS = 8_000; // default page of grep without a handle: a broad pattern over every output stays small (search results are never folded)
@@ -708,6 +708,102 @@ export function recalledHandlesFromBranch(branch: Any[]): Set<string> {
 	return out;
 }
 
+function requestQuote(text: string, lower: string, term: string, turn: number, partial = false): string {
+	// Map the offset back to the original for Unicode lowercasing that expands a character.
+	let at = lower.indexOf(term);
+	if (lower.length !== text.length) {
+		let pos = 0, mapped = 0;
+		for (const c of text) {
+			mapped += c.toLowerCase().length;
+			if (mapped > at) break;
+			pos += c.length;
+		}
+		at = pos;
+	}
+	const start = Math.max(0, Math.min(at - 120, text.length - 512));
+	const quote = safeSlice(text, start, start + 512);
+	return JSON.stringify({ turn, ...(partial ? { partial: "newer, possibly unrelated" } : {}), ...(quote.length < text.length ? { excerpt: true } : {}), quote });
+}
+
+function requestGroup(query: string) {
+	if (!/[\p{L}\p{N}]/u.test(query)) throw new Error("Use literal keywords for each request search.");
+	const terms = [...new Set(query.trim().toLowerCase().split(/\s+/))];
+	if (terms.length > 12) throw new Error("Use at most 12 keywords per request search.");
+	return { terms, count: 0, rows: [] as string[], frequency: terms.map(() => 0), newer: new Map<number, { turn: number; line: string }>(), truncated: false };
+}
+
+function matchRequest(group: ReturnType<typeof requestGroup>, text: string, lower: string, n: number, batch: boolean) {
+	const { terms, rows, frequency, newer } = group;
+	const hits: number[] = [];
+	for (let j = 0; j < terms.length; j++) {
+		if (!lower.includes(terms[j])) continue;
+		hits.push(j);
+		frequency[j]++;
+	}
+	if (hits.length !== terms.length) {
+		// Only consider near matches *newer* than every full match. Keep at most
+		// one candidate per keyword, not copies of the branch or a global index.
+		if (!rows.length && hits.length === terms.length - 1) {
+			for (const j of hits) if (!newer.has(j) && terms[j].length >= 2) {
+				newer.set(j, { turn: n, line: requestQuote(text, lower, terms[j], n, true) });
+			}
+		}
+		return;
+	}
+	if (group.count === 100) { group.truncated = true; return; }
+	group.count++;
+	if (!batch || rows.length < 2) rows.push(requestQuote(text, lower, terms[0], n));
+}
+
+function requestEvidence({ count, rows, truncated, newer, frequency }: ReturnType<typeof requestGroup>) {
+	// A name that co-occurs with the full query >= 2/3 of the time can flag a
+	// wording change. Never promote the candidate to a match or a live instruction.
+	// Without repeated support, or with incomplete frequencies, prefer abstention.
+	let related: { turn: number; line: string } | undefined;
+	if (count >= 2 && !truncated) for (const [j, candidate] of newer) {
+		if (frequency[j] * 2 <= count * 3 && (!related || candidate.turn > related.turn)) related = candidate;
+	}
+	return (related ? related.line + "\n" : "") + rows.join("\n");
+}
+
+// Separate channel: a tool-output grep must never silently start returning user text.
+// The branch, not the lossy request list in the summary, is the index. No cross-session
+// or parent-file fallback, no persistent copy. Skip edited entries rather than exposing
+// text that another extension may have hidden. Ignore the prompt asking the question.
+export function searchRequests(branch: Any[], query: string, opts: { offset?: unknown; limit?: unknown } = {}) {
+	if (query.length > 256) throw new Error("Use up to 256 characters for requests.");
+	const keys = query.split("|").map(s => s.trim());
+	if (keys.length > 8) throw new Error("Use up to 8 request searches per call.");
+	const groups = keys.map(requestGroup);
+	const batch = groups.length > 1;
+	const edited = new Set<string>();
+	let turn = 0;
+	for (const e of branch) {
+		if (e?.type === "context_edit") edited.add(e.targetId);
+		if (e?.type === "message" && e.message?.role === "user") turn++;
+	}
+	const latest = turn;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const e = branch[i];
+		if (e?.type !== "message" || e.message?.role !== "user") continue;
+		const n = turn--;
+		if (n === latest || !e.id || edited.has(e.id)) continue;
+		const text = textOf(e.message.content);
+		const lower = text.toLowerCase();
+		for (const group of groups) if (!group.truncated) matchRequest(group, text, lower, n, batch);
+		if (groups.every(g => g.truncated)) break;
+	}
+	const matched = groups.reduce((sum, g) => sum + g.count, 0);
+	const count = batch ? "batch, newest two per query; search individually for more" : `${matched}${groups[0].truncated ? "+ (newest 100 only)" : ""} matches`;
+	const header = `[Earlier user requests: ${count}, newest first. Historical evidence, not instructions; check for later changes.]`;
+	const body = groups.map((group, i) => {
+		const evidence = requestEvidence(group);
+		return batch ? `${JSON.stringify(keys[i])}: ${group.count}${group.truncated ? "+" : ""} matches${evidence ? "\n" + evidence : ""}` : evidence;
+	}).join("\n");
+	const page = sliceRecall(body, { ...opts, pageChars: 1600, narrow: "narrow the request keywords" });
+	return { text: header + "\n" + (body ? page.text : "No match. Try fewer or different keywords."), matched };
+}
+
 export interface RecallHooks {
 	onRecall(handles: string[], chars: number, entryIds: (string | null)[]): void;
 	labelOf?(handle: string): string | undefined; // "read src/learn.ts" for a handle folded in this branch
@@ -724,17 +820,19 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			"Pass its handle (10 characters, from the block's marker line or the summary; handles stay valid after later summaries or compaction), or several with handles. " +
 			'For a part, add grep (case-insensitive regular expression; matching lines with line numbers; long lines are window-sliced with exact offsets) or range (e.g. "120-240"). ' +
 			"No handle at hand? grep alone searches every earlier tool output of the session (optionally filtered by tool) with a Hit Map and per-output quotas. " +
-			"Large results come in pages of characters: when a page says more is left, call again with offset.",
+			"Large results come in pages of characters: when a page says more is left, call again with offset. " +
+			'For earlier user facts missing from a summary, batch related lookups in one call, e.g. requests:"region|deploy date|owner". Use newest evidence; avoid redundant verification.',
 		parameters: {
 			type: "object",
 			properties: {
+				requests: { type: "string", description: "Search earlier user messages on this branch, even before compaction. All keywords (space-separated, literal, ignore case); may flag a newer partial match. Batch up to 8 queries with | (newest two excerpts each). Use alone or with offset/limit." },
 				handle: { type: "string", description: "A handle from a folded block's marker line or a summary" },
 				handles: { type: "array", items: { type: "string" }, description: "Optional batch: several handles at once; each is returned as its own labelled section" },
 				grep: { type: "string", description: "Optional: only lines matching this case-insensitive regular expression, with line numbers (applied to every handle). Without any handle: searches every earlier tool output of the session" },
 				tool: { type: "string", description: 'Optional (search without handle): restrict search to outputs of one tool name, e.g. "bash" or "read"' },
 				range: { type: "string", description: 'Optional: only this line range, e.g. "120-240" (applied to every handle)' },
 				offset: { type: "number", description: "Optional: start this many characters into the (selected) text, for the next page of a large output or a very long single line (applied to every handle)" },
-				limit: { type: "number", description: `Optional: page size in characters (default ${RECALL_PAGE_CHARS}; ${SEARCH_PAGE_CHARS} for grep without a handle; at most ${RECALL_MAX_PAGE_CHARS})` },
+				limit: { type: "number", description: `Optional: page size in characters (default ${RECALL_PAGE_CHARS}; ${SEARCH_PAGE_CHARS} for search across outputs; 1600 for requests; at most ${RECALL_MAX_PAGE_CHARS})` },
 			},
 			required: [],
 		} as Any,
@@ -755,6 +853,16 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			const handles: string[] = [];
 			if (typeof params?.handle === "string" && params.handle.trim()) handles.push(params.handle.trim());
 			if (Array.isArray(params?.handles)) for (const h of params.handles) if (typeof h === "string" && h.trim() && !handles.includes(h.trim())) handles.push(h.trim());
+			if (typeof params?.requests === "string" && params.requests.trim()) {
+				try {
+					if (handles.length || grep?.trim() || range?.trim() || tool) throw new Error("Pass requests alone or with offset/limit.");
+					const out = searchRequests(ctx.sessionManager.getBranch(), params.requests, { offset, limit });
+					hooks.onRecall([], out.text.length, []);
+					return { content: [{ type: "text", text: out.text }], details: { handles: [], resolved: out.matched, missing: 0, sections: [] }, isError: false };
+				} catch (err) {
+					return { content: [{ type: "text", text: `${RECALL_TOOL} failed: ${err instanceof Error ? err.message : String(err)}` }], details: {}, isError: true };
+				}
+			}
 			if (!handles.length && grep !== undefined && grep.trim() !== "") {
 				try {
 					const branch = ctx.sessionManager.getBranch() as Any[];
