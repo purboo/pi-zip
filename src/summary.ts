@@ -406,7 +406,7 @@ export const BUDGET = {
 	pinned: envInt("SUM_PINNED", 2000), // deterministic verbatim user red-lines/constraints (eta == 1 across 500+ compactions)
 	users: envInt("SUM_USERS", 2600), // the newest requests, verbatim
 	usersFirst: envInt("SUM_USERS_FIRST", 3000), // the session's first requests (must exceed 2838-char single-request clip), verbatim while they fit
-	usersShort: envInt("SUM_USERS_SHORT", 800), // the requests between, one shortened line each (SHORT_CHARS), newest first while they fit; the rest are counted
+	usersShort: envInt("SUM_USERS_SHORT", 800), // shortened middle: mostly recent, plus up to two diverse quotes
 	files: envInt("SUM_FILES", 2400),
 	cmds: envInt("SUM_CMDS", 2600),
 	cmdChars: envInt("SUM_CMD_CHARS", 75), // one command row's command, clipped in the middle
@@ -455,26 +455,21 @@ const PIN_MAX_ITEMS = 12;
 const PIN_ROOT_KEEP = 2; // age-stratified tier-0: preserve earliest 2 root constraints across arbitrary compaction generations
 const PIN_ITEM_CHARS = 160;
 
-const pinPolarity = (s: string): -1 | 0 | 1 => (PIN_NEG_RE.test(s) ? -1 : PIN_POS_RE.test(s) ? 1 : 0);
+const pinPolarity = (s: string): -1 | 0 | 1 => (PIN_NEG_RE.test(s) || /\bmust(?: not|n't)\b/i.test(s) ? -1 : PIN_POS_RE.test(s) ? 1 : 0);
+// A bare polarity change is safe only on the same subject. Do not stem identifiers,
+// strip action verbs (enable vs disable), or tokenize away non-Latin subjects.
+const PIN_MODALITY_RE = /\b(?:must(?: not|n't)?|never|do not|don't|always|forbid|forbidden|strictly|only(?= use))\b|\u7981\u6b62|\u4e25\u7981|\u4e0d\u8981|\u5fc5\u987b|\u52a1\u5fc5|\u6c38\u8fdc|\u4e0d\u80fd|\u5207\u5fcc|\u7edd\u4e0d|\u522b(?=\u7528)|\u53ea(?=\u7528)/gi;
+const pinSubject = (s: string) => s.replace(PIN_MODALITY_RE, " ").replace(/\s+/g, " ").trim().replace(/[.!\u3002\uff01]$/, "");
 const pinTopicTokens = (s: string): Set<string> => argTokens(s.replace(/\[superseded\]$/i, "").replace(PIN_POLARITY_STRIP_RE, " "));
 
-/**
- * Deterministic bilingual extraction of hard user constraints/red-lines (zero LLM cost, age-stratified tier-0 retention
- * + deterministic polarity-reversal supersession marking).
- */
-/** Parse append-only Gen-0 invariant lines (G0#k: ...) verbatim from a previous summary. */
+/** Only the cold prefix can carry G0 rules. A lookalike heading in narrative or tool text is not a user event. */
 export function parseGen0(text: string | null): string[] {
 	if (!text) return [];
 	const lines = text.split("\n");
+	const start = lines[0] === SUMMARY_MARK ? 1 : 0;
+	if (lines[start] !== GEN0_HEAD) return [];
 	const items: string[] = [];
-	let inGen0 = false;
-	for (const l of lines) {
-		if (l === GEN0_HEAD) { inGen0 = true; continue; }
-		if (inGen0) {
-			if (l.startsWith("## ") || COVERS_ROW.test(l)) break;
-			if (/^G0#\d+:\s+/.test(l)) items.push(l);
-		}
-	}
+	for (let i = start + 1; i < lines.length && /^G0#\d+:\s+/.test(lines[i]); i++) items.push(lines[i]);
 	return items;
 }
 
@@ -487,71 +482,65 @@ export interface Gen0Build {
 
 /**
  * Append-Only Gen-0 Cold Prefix (v0.9.0 Track B):
- * Existing G0#1..G0#k lines are NEVER mutated or reordered in place; new constraints append as G0#(k+1),
- * and polarity/override reversals are emitted into Gen-1 `revocations` so SUMMARY_MARK + Gen-0 stays a
- * byte-exact prefix across compactions (prefix-cache reuse).
+ * Valid G0 lines stay byte-identical until rebase; sparse IDs are allowed. Rebuild the
+ * live set from this branch alone. Explicit updates stay outside the cached prefix.
  */
 export function buildGen0(prevSummary: string | null, newUsers: readonly string[], maxChars = GEN0_MAX_CHARS): Gen0Build {
-	const prevItems = parseGen0(prevSummary);
-	const norm = (s: string) => s.replace(/^G0#\d+:\s*/, "").replace(/^[-*•\s]+/, "").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 80);
-	const seen = new Set(prevItems.map(norm));
-
-	const added: string[] = [];
-	const newRaw: string[] = [];
+	const items: string[] = [];
+	const live = new Map<string, number>(); // full, case-sensitive wire text -> event index
+	const superseded = new Map<number, number>();
+	const subjects: string[] = [];
+	const pols: number[] = [];
+	let lastId = 0, repair = false;
+	function append(body: string, prior?: string) {
+		// Reasserting A after A -> B is a new event, not a duplicate of the first A.
+		if (!prior && live.has(body)) return;
+		const j = items.length;
+		const given = prior ? Number(/^G0#(\d+)/.exec(prior)?.[1]) : lastId + 1;
+		// Old summaries may have reused IDs after eviction. Repair only the broken suffix.
+		if (!Number.isSafeInteger(given) || given <= lastId || given > Number.MAX_SAFE_INTEGER / 2) repair = true;
+		lastId = repair ? lastId + 1 : given;
+		items.push(prior && !repair ? prior : `G0#${lastId}: ${body}`);
+		const pol = pols[j] = pinPolarity(body);
+		const subject = subjects[j] = pinSubject(body);
+		// Only explicit *replacement* language permits a fuzzy topic match. A plain
+		// prohibition on one object does not replace a rule about its sibling.
+		const override = REVOKE_RE.test(body.replace(/\b(?:do not use|don't use)\b|\u4e0d\u8981/gi, ""));
+		const topic = override ? pinTopicTokens(body) : undefined;
+		for (const [old, i] of live) {
+			let replaces = old === body || (pol !== 0 && pols[i] === -pol && !!subject && subjects[i] === subject);
+			if (!replaces && topic && topic.size >= 2) {
+				const priorTopic = pinTopicTokens(old);
+				let common = 0;
+				for (const token of topic) if (priorTopic.has(token)) common++;
+				replaces = common >= 2 && common >= 0.30 * Math.min(topic.size, priorTopic.size);
+			}
+			if (replaces) {
+				live.delete(old);
+				superseded.set(i, j);
+			}
+		}
+		live.set(body, j);
+	}
+	for (const line of parseGen0(prevSummary)) append(line.replace(/^G0#\d+:\s*/, ""), line);
 	for (const req of newUsers) {
 		for (const rawLine of req.split("\n")) {
 			const clean = rawLine.replace(/^[-*•\d.)\s]+/, "").trim();
 			if (clean.length < 6 || !(PIN_RE.test(clean) || REVOKE_RE.test(clean))) continue;
 			if (isExploratoryQuestion(clean)) continue;
-			const clipped = clip(clean, PIN_ITEM_CHARS);
-			const k = norm(clipped);
-			if (seen.has(k)) continue;
-			seen.add(k);
-			newRaw.push(clipped);
-		}
-	}
-
-	let nextId = prevItems.length + 1;
-	for (const c of newRaw) {
-		added.push(`G0#${nextId++}: ${c}`);
-	}
-
-	let items = [...prevItems, ...added];
-	let rebased = false;
-
-	// Detect revocations (polarity flip or explicit override language with topic overlap) WITHOUT mutating earlier G0 lines
-	const allBody = items.map((l) => l.replace(/^G0#\d+:\s*/, ""));
-	const pols = allBody.map(pinPolarity);
-	const topics = allBody.map(pinTopicTokens);
-	const revokedIdx = new Set<number>();
-	const revocations: string[] = [];
-	for (let i = 0; i < items.length - 1; i++) {
-		if (topics[i].size < 2) continue;
-		for (let j = items.length - 1; j > i; j--) {
-			if (topics[j].size < 2) continue;
-			let inter = 0;
-			for (const t of topics[i]) if (topics[j].has(t)) inter++;
-			const jac = tokenJaccard(topics[i], topics[j]);
-			const overlap = inter / Math.max(1, Math.min(topics[i].size, topics[j].size));
-			const isFlip = pols[i] !== 0 && pols[j] === -pols[i] && (jac >= 0.40 || (inter >= 2 && overlap >= 0.50));
-			const isExplicitOverride = REVOKE_RE.test(allBody[j]) && inter >= 2 && overlap >= 0.30;
-			if (isFlip || isExplicitOverride) {
-				revokedIdx.add(i);
-				const idOld = items[i].split(":")[0];
-				const idNew = items[j].split(":")[0];
-				revocations.push(`- Revokes ${idOld} → active rule is ${idNew}: ${clip(allBody[j], 130)}`);
-				break;
-			}
+			append(clipMid(clean, PIN_ITEM_CHARS));
 		}
 	}
 
 	const totalLen = items.reduce((n, l) => n + l.length + 1, 0);
-	if (totalLen > maxChars) {
-		// Rebase only when Gen-0 cap is exceeded: keep earliest 2 root invariants + newest active items within budget
-		const live = items.filter((_, i) => !revokedIdx.has(i));
+	const active = [...live.values()].map(i => items[i]);
+	// Charge a bounded allowance per edge too: repeatedly flipping a short rule must
+	// not grow the updates outside the prefix into an unbounded second summary.
+	if (totalLen > maxChars || superseded.size * 180 > GEN0_MAX_CHARS) {
+		// Keep earliest 2 root invariants + newest active items within budget.
 		const kept: string[] = [];
-		const roots = live.slice(0, PIN_ROOT_KEEP);
-		const tail = live.slice(PIN_ROOT_KEEP).reverse();
+		const roots = active.slice(0, PIN_ROOT_KEEP);
+		const tail = active.slice(PIN_ROOT_KEEP).reverse();
 		let used = 0;
 		for (const r of roots) {
 			if (used + r.length + 1 <= maxChars) { kept.push(r); used += r.length + 1; }
@@ -560,12 +549,21 @@ export function buildGen0(prevSummary: string | null, newUsers: readonly string[
 		for (const t of tail) {
 			if (used + t.length + 1 <= maxChars) { tailKept.push(t); used += t.length + 1; }
 		}
-		items = [...kept, ...tailKept.reverse()];
-		rebased = true;
+		kept.push(...tailKept.reverse());
+		// Every retained line is live; old indices and edges no longer belong to this prefix.
+		return { items: kept, active: kept.slice(), revocations: [], rebased: true };
 	}
 
-	const active = items.filter((_, i) => !revokedIdx.has(i));
-	return { items, revocations, active, rebased };
+	// Resolve chains backwards so no 'active rule' edge points at a revoked event.
+	const revocations: string[] = [];
+	for (let i = items.length - 1; i >= 0; i--) {
+		const next = superseded.get(i);
+		if (next === undefined) continue;
+		const target = superseded.get(next) ?? next;
+		superseded.set(i, target);
+		revocations.push(`- Revokes ${items[i].split(":")[0]} → active rule is ${clip(items[target], 136)}`);
+	}
+	return { items, revocations: revocations.reverse(), active, rebased: repair };
 }
 
 /**
@@ -793,9 +791,19 @@ function collapseRepeats(items: string[], sigOf: (s: string) => string): string[
 	return out;
 }
 
+// Reserve a small part of the middle-request budget for diverse, exact pieces of evidence.
+// These remain numbered user quotes, never inferred facts or new constraints. A shape only
+// competes for a slot (it cannot remove anything from the ordinary recent window).
+// Use the same admission key for a short statement AND a subsequent correction,
+// even if the latter has no identifier. Never use this lossy key to revoke a pin.
+function evidenceShape(line: string): string {
+	const s = line.startsWith(SHORT_MARK) ? line.slice(SHORT_MARK.length) : line;
+	return s.slice(0, SHORT_CHARS).toLowerCase().replace(/\d+(?:[.:/-]\d+)*/g, "#").replace(/\s+/g, " ").slice(0, 12);
+}
+
 /**
  * User requests, previous (older) then new, numbered over the whole session: the first requests (numbers 1..FIRST_REQUESTS, while
- * they fit usersFirst) and the newest (users) verbatim; the ones between shortened to one line (usersShort, newest first); the rest
+ * they fit usersFirst) and the newest (users) verbatim; the ones between shortened to one line (usersShort, mostly recent); the rest
  * counted. A request already shortened stays as it is.
  */
 function mergeUsers(prev: Items, now: string[], maxChars = BUDGET.users + BUDGET.usersFirst + BUDGET.usersShort): { lines: string[]; omitted: number } {
@@ -823,9 +831,37 @@ function mergeUsers(prev: Items, now: string[], maxChars = BUDGET.users + BUDGET
 		used += all[k].t.length + 1;
 		keep.set(k, all[k].t);
 	}
+	// Up to two compact witnesses. Ignore older copies of a shape even if the newer
+	// value is in the verbatim window. Pay for an extra omission marker per gap.
 	used = 0;
-	for (; k >= 0 && !keep.has(k); k--) {
-		const l = all[k].t.startsWith(SHORT_MARK) ? all[k].t : SHORT_MARK + clip(all[k].t, SHORT_CHARS);
+	// If all remaining requests fit, do not change the window at all. Otherwise,
+	// select both witnesses together: reserving one may displace the other.
+	const shortLine = (i: number) => all[i].t.startsWith(SHORT_MARK) ? all[i].t : SHORT_MARK + clip(all[i].t, SHORT_CHARS);
+	let cold = k;
+	for (let room = capShort; cold >= 0 && !keep.has(cold); cold--) {
+		room -= shortLine(cold).length + 8;
+		if (room < 0) break;
+	}
+	const witnessBudget = cold >= 0 && !keep.has(cold) ? Math.floor(capShort / 3) : 0;
+	const seen = new Set<string>();
+	let witnesses = 0;
+	for (let i = all.length - 1; i >= 0 && witnesses < 2 && used + 48 <= witnessBudget; i--) {
+		const shape = evidenceShape(all[i].t);
+		if (!shape || seen.has(shape)) continue;
+		seen.add(shape);
+		if (i > k || keep.has(i)) continue;
+		const t = all[i].t;
+		const body = t.startsWith(SHORT_MARK) ? t.slice(SHORT_MARK.length) : t;
+		if (body.length < 12 || body.length > SHORT_CHARS || /[\r\n\u2026?\uff1f]/.test(body) || PIN_RE.test(body)) continue;
+		const l = SHORT_MARK + body;
+		if (used + l.length + 48 > witnessBudget) continue;
+		used += l.length + 48;
+		keep.set(i, l);
+		witnesses++;
+	}
+	for (; k >= 0; k--) {
+		if (keep.has(k)) continue;
+		const l = shortLine(k);
 		if (used + l.length + 8 > capShort) break;
 		used += l.length + 8;
 		keep.set(k, l);
