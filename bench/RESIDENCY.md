@@ -70,6 +70,24 @@ BC wide on churn: 386 + 10,409, 5/6. In the earlier reader experiment neighborin
 
 Charge all removed sections once per epoch if a previously present direct reference disappears from the directory or the emitted text. This is pessimistic on page size but optimistic about knowing to ask and getting it in one call. A link still printed does not imply that the model will recognize when to use it. Atlas kept all 16,804 parsed handle occurrences (unique within each cut) while saving 14.35% resident tokens, about 1,287 per cut. On the later 40 cuts: 360,586 to 309,514, 86/86 text references. **Not a holdout:** two cited handles in snippets were lost by the first pass, and motivated the cross-reference exception. This sample spans older builds, not exclusively the current serializer. Neither historical linkage nor one-copy savings measure real task success or lower bills.
 
+## 0.11 implementation check (separate from the projections above)
+
+```sh
+bun test test/layers.test.ts
+bun bench/layers.ts
+bun bench/residency-local.ts --production --sessions="$HOME/.pi/agent/sessions" --since=2026-12-13
+# Optional, billable; synthetic prompt only, three forced cuts, no file context/tools.
+bun bench/layers.ts --writer=provider/model
+```
+
+The runtime emitter is deliberately more conservative than `project()` above. It never encodes request text into formulas. It preserves failures, test results, turn-only rows, sliced reads, look-alike disambiguators and the two latest table hints. A bounded, checksummed patch in the compaction details restores the full directory for the next cut. `layers.ts` checks all 20 expanded summaries byte-for-byte against the full chain. In overflow the terminal view went from 3,177 to 2,682 reference tokens. The original `residency-pair` and `residency-reader` experiments explicitly disable the new renderer before projecting; the ordinary `recovery` and `memory` benches now use it and propagate the metadata.
+
+On the same local 112-cut sample, `--production` inferred section boundaries from the stored summaries, skipping ambiguous or already abridged cases. 111 changed, none grew in reference tokens. 1,004,358 to 902,979 tokens (-10.1%), all 16,804 directory links and 249/249 previously visible direct references still present. This is a retrospective one-copy comparison, not a claim about spending or task performance.
+
+The runtime Journal does **not** accumulate arbitrary old deltas. The writer must explicitly select unchanged fact bullets. `layers.ts` drives the actual merger with a cooperative scripted writer and checks retrieval via exact `notes` phrases in original assistant replies. At 80 statements in 20 cuts, 80/80 remained literal, 80/80 could be searched separately. Scripted output 1,590 tokens vs 13,560 for full rewriting, excluding writer input (including new instructions and row labels), pricing and tool calls. At 240, 152 were literal in the final summary, 88 were evicted and 240/240 could be located individually by their **known** station labels. This does not test autonomous lookup choice.
+
+Three-cut smoke tests with real writers (15 statements) used Journal references on both GPT-6.3 Astra and Gemini 4 Neon Low. Strict verbatim presence varied: Astra 0/15 and 15/15 on separate runs, Neon 15/15. No semantic credit is inferred for non-verbatim answers. All 15 original replies' target statements were searchable in each run. These observations do not establish reliable semantic retention or a measured production output reduction.
+
 ## Distinct assistant-only facts: a separate weakness
 
 Put one, four or twelve new synthetic calibration statements in an assistant message in each of 20 blocks, absent from user and tool messages. Give both writers exactly those statements as the new delta. BC keeps all blocks, whereas zip's existing fresh narrative replaces its predecessor. An ideal rolling writer explicitly recopies all earlier facts every time. `journal()` instead queues actual emitted deltas in order, evicting whole oldest blocks under 10,000 narrative / 28,000 total characters before Atlas projection. It is a terminal simulation, not a new Pi write path. Only scripted writer outputs are charged, **not** prompts or actual API consumption.

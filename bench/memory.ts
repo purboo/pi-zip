@@ -101,14 +101,15 @@ export function roundEvidence(n: number) {
 }
 
 type Scenario = "policy" | "pressure" | "updates" | "overflow";
-export async function chain(scenario: Scenario, generations = 100) {
+export async function chain(scenario: Scenario, generations = 100, memory = true) {
 	const pressure = scenario === "pressure";
 	let previous = "";
+	let details: object = {};
 	const samples: { generation: number; chars: number; mode: string; checks: Record<string, boolean> }[] = [];
 	for (let n = 1; n <= generations; n++) {
 		const entries = [];
 		const timestamp = stamp(n);
-		if (previous) entries.push({ sourceEntry: { type: "compaction", id: `s${n - 1}` }, messages: [{ role: "compactionSummary", summary: previous, timestamp }] });
+		if (previous) entries.push({ sourceEntry: { type: "compaction", id: `s${n - 1}`, summary: previous, details }, messages: [{ role: "compactionSummary", summary: previous, timestamp }] });
 		function add(id: string, message: object) {
 			const m = { timestamp, ...message };
 			entries.push({ sourceEntry: { type: "message", id, message: m }, messages: [m] });
@@ -129,8 +130,9 @@ export async function chain(scenario: Scenario, generations = 100) {
 		const ctx = n % 5 ? { model: { id: "fixture" }, modelRegistry: { complete: async () => ({ stopReason: "stop", content: [{ type: "text", text: "Reviewed staging measurements." }] }) } } : {};
 		const cut = await buildCut({ blocks, calls: toolCallIndex(blocks), folds: [], cutIdx: blocks.length - 1,
 			firstKeptEntryId: `keep${n}`, prefixTokens, summaryTokensPlanned: 7000, scale: UNIT,
-			sumTrigger: "cold", ctxTokens: prefixTokens + blocks.at(-1)!.tokens, ctxAfterFolds: prefixTokens + blocks.at(-1)!.tokens, userTurns: requests.length + 1 }, ctx);
+			sumTrigger: "cold", ctxTokens: prefixTokens + blocks.at(-1)!.tokens, ctxAfterFolds: prefixTokens + blocks.at(-1)!.tokens, userTurns: requests.length + 1 }, ctx, undefined, undefined, memory);
 		previous = cut.text;
+		details = { by: "pi-zip", ...(cut.atlas ? { atlas: cut.atlas } : {}) };
 		const { active, valid } = readRules(previous);
 		const has = (line: string) => active.includes(line);
 		const checks: Record<string, boolean> = { references: valid, size: previous.length <= SUMMARY_HARD_CHARS };

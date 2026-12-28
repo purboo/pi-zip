@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0
+
+- **Atlas:** compact redundant output-directory rows in the model view; keep a checked, reversible copy of the changed directory sections in Pi's compaction details for future merges. Preserve links, disambiguators, errors and recent hints. No external index or service.
+- **Journal:** the existing narrative writer can explicitly carry unchanged fact bullets by reference. Updates are written in full, older copies yield to new values of unique fields, and copied rows are evicted whole under pressure. Invalid references use the existing marked-stale fallback. No extra model call.
+- **Branch-local evidence:** `zip_recall({ requests: "..." })` for earlier user statements and `zip_recall({ notes: "..." })` for completed assistant replies. Separate from tool-output search; no parent lookup, edited entries or hidden reasoning. Requests support guarded spelling leads and a bounded search cue after compaction.
+- Improve repeated-cut handling of changed and reinstated constraints, preserve diverse short user quotes, and group consecutive read paths. Add serializer, paired recovery, residency and capacity benchmarks. No configuration changes.
+
 ## 0.10.3
 
 - Recognize inverse and JSON-escaped rejections of reasoning effort `none`. Reuse the existing bounded `low` retry and per-process provider/model preference. Do not repeat explicit safety blocks.

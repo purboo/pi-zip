@@ -10,7 +10,7 @@ import { handleFor } from "../src/placeholder.ts";
 const models = process.argv.slice(2);
 if (!models.length) throw Error("Expected one or more provider/model arguments");
 const batches = fixture("overflow");
-const { view: zip } = await zipSearch(batches, []);
+const { view: zip } = await zipSearch(batches, [], undefined, false);
 const requests = batches.flat().filter(e => e.role === "user");
 const files = ["samples/r18.txt", "samples/r61.txt", "warehouse/receipt.txt", "samples/r86.txt", "samples/r100.txt", "samples/r7.txt"];
 const ordinals = [536, 551, 570, 593, 605, 190];

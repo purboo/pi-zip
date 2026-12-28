@@ -923,7 +923,7 @@ export class Zip implements ZipControl {
 		if (gate) return skip(gate);
 		const before = Math.round(p.ctxTokens);
 		const trigger: Cut["trigger"] = cold ? "cold" : "valve"; // the return that adopts it labels it (written early for a warm one, say)
-		const compaction = { summary: cut.text, firstKeptEntryId: cut.firstKeptEntryId, tokensBefore: before, details: { by: PRODUCT, via: "native", trigger, ...(door === "idle" ? { door } : {}) }, usage: cut.usage };
+		const compaction = { summary: cut.text, firstKeptEntryId: cut.firstKeptEntryId, tokensBefore: before, details: { by: PRODUCT, via: "native", trigger, ...(cut.atlas ? { atlas: cut.atlas } : {}), ...(door === "idle" ? { door } : {}) }, usage: cut.usage };
 		const known = new Set(branch.map((en: Any) => en?.id));
 		const ask = { compaction: compaction as Any | null, answered: false, askedAt: 0, askedWall: 0, until: Infinity };
 		this.cancelTimer(); // no producer call starts while Pi compacts (input arms the timer again)
@@ -1374,6 +1374,9 @@ export class Zip implements ZipControl {
 		const u = cut.usage;
 		return {
 			...(cut.narrativeMode ? { narrativeMode: cut.narrativeMode } : {}),
+			...(cut.atlas ? { atlasSavedChars: cut.atlas.directory.length + cut.atlas.table.length - cut.atlas.width - cut.atlas.tail } : {}),
+			...(cut.journalOffered ? { journalOffered: cut.journalOffered } : {}),
+			...(cut.journal ? { journalRows: cut.journal.reused, journalChars: cut.journal.chars, journalReplaced: cut.journal.replaced, journalEvicted: cut.journal.evicted } : {}),
 			...(cut.failureKind ? { failureKind: cut.failureKind } : {}),
 			...(u ? { summaryUsage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite } } : {}),
 		};
@@ -1491,7 +1494,7 @@ export class Zip implements ZipControl {
 		const estUsd = (p.scale.c * Math.max(0, p.prefixTokens - prevSum) * (Number(ctx?.model?.cost?.input) || 0)) / 1e6;
 		const bg: Bg = { key, head, prefixTokens: p.prefixTokens, aborted: false, promise: Promise.resolve(null), controller, estUsd };
 		const end = () => { if (this.bg === bg) this.bg = null; };
-		bg.promise = buildCut(p, ctx, controller.signal, room ? ROOM_WAIT_TIMEOUT_MS : BG_TIMEOUT_MS)
+		bg.promise = buildCut(p, ctx, controller.signal, room ? ROOM_WAIT_TIMEOUT_MS : BG_TIMEOUT_MS, this.recallMode === "tool")
 			.then((c) => {
 				if (bg.aborted || !c) return null;
 				this.completed(c, model, head, key, estUsd, p.scale.c * c.prefixTokens);
@@ -1669,7 +1672,7 @@ export class Zip implements ZipControl {
 		for (const t of live) if (t.toolCallId) this.foldedCalls.set(t.toolCallId, handleFor(t.entryId));
 		// the compaction draft goes FIRST: Pi writes its tokensBefore from the newest usage only while no edit follows that usage, so a
 		// fold drafted before it would make Pi's "Compacted from N tokens" the chars/4 of a half-applied projection (research pi-tricks §1a)
-		if (cut) ours.unshift({ type: "compaction", summary: cut.text, firstKeptEntryId: cut.firstKeptEntryId, details: { by: PRODUCT, trigger: cut.trigger, carried: false }, usage: cut.usage });
+		if (cut) ours.unshift({ type: "compaction", summary: cut.text, firstKeptEntryId: cut.firstKeptEntryId, details: { by: PRODUCT, trigger: cut.trigger, carried: false, ...(cut.atlas ? { atlas: cut.atlas } : {}) }, usage: cut.usage });
 		ours.push({ type: "custom", customType: COMMIT_CUSTOM, data: { carried: sentBefore, ...((cut || mixed) && sentBefore ? { next: true } : {}), ...(mixed ? { carriedIds: [...plan.carriedIds!] } : {}) } }); // says who first carried these edits (state.ts, plan.ts calibrate)
 		const before = Math.round(c * live.reduce((a, t) => a + t.entryTokens, 0));
 		const after = Math.round(c * live.reduce((a, t) => a + t.phTokens, 0));

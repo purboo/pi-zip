@@ -440,7 +440,7 @@ export function applyLazyLens(messages: readonly Any[], opts: LazyLensOpts): Laz
 	if (!(cliffAt && cliffAt > 0) && !(roomAt && roomAt > 0)) return null;
 
 	const rawEst = messages.reduce((sum, m) => (m?.role === "system" ? sum : sum + wireTokensOf(m)), 0);
-	let scale = opts.scale;
+	let scale: Pick<Scale, "O" | "c"> | null | undefined = opts.scale;
 	if (!scale && opts.branch.length > 0) {
 		// Derive real tokenizer ratio across the active branch (resetting runningEst at every compaction so post-compaction
 		// calibration stays exact instead of being diluted by pre-compaction messages).
@@ -470,7 +470,7 @@ export function applyLazyLens(messages: readonly Any[], opts: LazyLensOpts): Laz
 				found++;
 			}
 		}
-		if (found > 0) scale = { O: 0, c: bestC, measured: true };
+		if (found > 0) scale = { O: 0, c: bestC };
 	}
 
 	const cFactor = scale?.c ?? 1.0;

@@ -1,6 +1,8 @@
 // Summary (F11, F12): deterministic skeleton (user words verbatim + files/commands) + model-written narrative + handle table.
 // Thinking is never quoted or paraphrased: it is stripped before the model sees the prefix.
 import { randomUUID } from "node:crypto";
+import { expandAtlas, renderAtlas } from "./atlas.ts";
+import { JOURNAL_GUIDE, mergeJournal, prepareJournal } from "./journal.ts";
 import { argTokens, normalizeCallArgs, supersededIndices, tokenJaccard } from "./causal.ts";
 import { blockTime, cdDirOf, clipMid, distinctLines, handleFor, keyTexts, outcomeHint, RECALL_TOOL, shortArgs, strippableCdDirs, whenLabel } from "./placeholder.ts";
 import { type Block, type Cut, type PlanResult, NARRATIVE_CALL_MAX, NARRATIVE_MAX, SUMMARY_HARD_CAP, settings, toolCallIndex } from "./plan.ts";
@@ -972,7 +974,7 @@ const list = (title: string, m: { kept: string[]; omitted: number }, marker: str
  * merged from the previous summary `previous` (any format) and this prefix. `tableText` = the folded-outputs table the caller will
  * append, so the index does not repeat its handles.
  */
-export function skeleton(prefix: Block[], previous: string | null, tableText = "", file?: FileRecall): { text: string; users: number; topEntities: string[]; gen0: Gen0Build; deadEnds: string[] } {
+export function skeleton(prefix: Block[], previous: string | null, tableText = "", file?: FileRecall): { text: string; directoryAt: number; users: number; topEntities: string[]; gen0: Gen0Build; deadEnds: string[] } {
 	const calls = toolCallIndex(prefix);
 	const results = new Map<string, Block>();
 	for (const b of prefix) if (b.kind === "toolResult") results.set(b.msg.toolCallId, b);
@@ -1174,6 +1176,7 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 		tailIx.forEach((i, k) => hints[k] && (now[i].hint = hints[k]!));
 	}
 	// Tier 2 (M5): Monkey Entity Inverted Directory for repeated entities + Top-15 SSOT active entity keys
+	const directoryAt = sumLen(out) - 1;
 	const listedSoFar = out.join("\n") + "\n" + tableText;
 	const entDir = buildEntityDirectory(now, previous, listedSoFar, wf.entities);
 	if (entDir.section) out.push(entDir.section);
@@ -1181,7 +1184,7 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 	const idxTokBudget = Math.min(INDEX_TOKENS, Math.max(120, Math.floor(wf.index / 4)));
 	const index = handleIndex(now, previous, out.join("\n") + "\n" + tableText, idxTokBudget, file);
 	if (index) out.push(index);
-	return { text: out.join("\n"), users: users.length, topEntities: entDir.topEntities, gen0, deadEnds: dedupErrors.slice(-6) };
+	return { text: out.join("\n"), directoryAt, users: users.length, topEntities: entDir.topEntities, gen0, deadEnds: dedupErrors.slice(-6) };
 }
 
 /** Pi's own serializer (lazy import: only needed when a summary is actually written); a plain-text fallback if it is unavailable. */
@@ -1196,6 +1199,8 @@ async function serialize(msgs: Any[]): Promise<string> {
 
 export interface Narrative {
 	text: string | null;
+	journal?: Cut["journal"];
+	journalOffered?: number;
 	ok: boolean;
 	ms: number;
 	costUsd: number;
@@ -1224,7 +1229,7 @@ const lowEffort = new Set<string>(); // provider/model keys that need an explici
  * narrative: the call merges it with what the prefix adds into ONE narrative (newer values replace older ones, finished todos go,
  * durable facts stay), so no stale copy of an earlier narrative is carried next to the new one.
  */
-export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number, ownSignal?: AbortSignal, previous: PrevNarrative | null = null, timeoutMs = 120_000, activeEntities: string[] = []): Promise<Narrative> {
+export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number, ownSignal?: AbortSignal, previous: PrevNarrative | null = null, timeoutMs = 120_000, activeEntities: string[] = [], journalLimit = 0): Promise<Narrative> {
 	const t0 = Date.now();
 	const model = ctx.model;
 	if (!model) return { text: null, ok: false, ms: 0, costUsd: 0, error: "no current model" };
@@ -1240,8 +1245,10 @@ export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number,
 	try {
 		const conv = await serialize(msgs);
 		const words = narrativeWords(budgetTokens, !!previous);
+		const candidate = journalLimit && previous && !previous.foreign ? prepareJournal(previous.text) : undefined;
+		const delta = candidate && candidate.input.length <= PREV_NARRATIVE_CHARS ? candidate : undefined;
 		const prev = previous
-			? `<previous-narrative${previous.at ? ` written="${previous.at}"` : ""}>\n${previous.text}\n</previous-narrative>\n\n`
+			? `<previous-narrative${previous.at ? ` written="${previous.at}"` : ""}>\n${delta?.input ?? previous.text}\n</previous-narrative>\n\n`
 			: "";
 		const merge = previous
 			? `The <previous-narrative> block is the narrative of the ${previous.foreign ? "earlier summary (written by another summariser)" : "previous summary"}: it covers everything before this conversation. ` +
@@ -1260,7 +1267,7 @@ export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number,
 			`When referencing an output or active entity, cite its canonical key/handle from <active-entities> or exact command/path so look-alike runs stay distinguishable. Output only these markdown sections:\n` +
 			`## Active state & async tasks (running subagents, open workflows, pending checks, blockers)\n` +
 			`## Decisions and rationale (include rejected alternatives and why so they are not retried)\n## Current state of the work\n## Open todos / next steps\n## Key facts to remember (exact numeric metrics, thresholds, interface signatures, paths, identifiers, and results the work still depends on)\n` +
-			merge +
+			merge + (delta ? JOURNAL_GUIDE : "") +
 			`Be concrete and keep exact paths, names and numbers. Stay under about ${words} words` +
 			(previous ? ` (a hard limit: the previous narrative and the conversation together say more, so compress: keep what the work still depends on, drop how it got there and whatever is finished)` : "") +
 			`. Do not call tools.`;
@@ -1292,7 +1299,9 @@ export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number,
 				if ((res.content ?? []).some((c: Any) => c.type === "toolCall")) throw new Error("summariser attempted a tool call");
 				const text = textOf(res.content).trim();
 				if (!text) throw new Error("empty narrative");
-				return { text, ok: true, ms: Date.now() - t0, costUsd, usage };
+				const merged = delta ? mergeJournal(text, delta.records, journalLimit) : { text };
+				if (!merged) return { text: null, ok: false, ms: Date.now() - t0, costUsd, usage, error: "invalid or oversized journal reference", journalOffered: delta?.records.length };
+				return { ...merged, ...(delta ? { journalOffered: delta.records.length } : {}), ok: true, ms: Date.now() - t0, costUsd, usage };
 			} catch (err) {
 				lastErr = err instanceof Error ? err.message : String(err);
 				if (!low && model.reasoning && EFFORT_REFUSED_RE.test(lastErr) && !signal.aborted) {
@@ -1310,11 +1319,12 @@ export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number,
 }
 
 /** The cold summary (skeleton + narrative + handle table) for a planned cut. */
-export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, timeoutMs = 120_000): Promise<Cut> {
+export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, timeoutMs = 120_000, memory = true): Promise<Cut> {
 	const { foldMin, keepLines } = settings();
 	const t0 = performance.now();
 	const prefix = p.blocks.slice(0, p.cutIdx!);
-	const prev = prefix[0]?.kind === "summary" ? String(prefix[0].msg.summary ?? "") || null : null;
+	const prev = prefix[0]?.kind === "summary" ? expandAtlas(String(prefix[0].msg.summary ?? ""), prefix[0].atlas, SUMMARY_HARD_CHARS) || null : null;
+	const layered = memory && !p.fileRecall;
 	const shared = strippableCdDirs(bashCommands(prefix.filter((b) => b.kind !== "summary")), parseSummary(prev).cmdDirs);
 	const texts: string[] = [];
 	const keyLists: string[][] = [];
@@ -1355,12 +1365,13 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, ti
 	const nb = clamp(plannedTok4 - tok4(sk.text), 300, Math.min(NARRATIVE_MAX, maxNarrByHardCap));
 	const prevAt = prefix[0]?.kind === "summary" ? Number(prefix[0].msg.timestamp) || 0 : 0;
 	const prevNarr = previousNarrative(prev, prevAt, Math.min(B_NARR_CHARS, narrativeWords(nb, true) * PREV_CHARS_PER_WORD));
-	const nar = await narrative(prefix, ctx, nb, signal, prevNarr, timeoutMs, sk.topEntities);
 	let text = sk.text;
 	const how = file ? `read an output's file by its handle (${file.dir}/<handle>.txt)` : `${RECALL_TOOL} an output by its handle`;
 	// Hard narrative char cap <= B_NARR_CHARS (10,000) and total summary cap <= SUMMARY_HARD_CHARS (28,000)
 	const tableChars = table ? table.length + 1 : 0;
 	const narrMaxChars = Math.max(800, Math.min(B_NARR_CHARS, nb * 6, SUMMARY_HARD_CHARS - sk.text.length - tableChars - 80));
+	const allowDelta = layered && prev?.startsWith(SUMMARY_MARK + "\n") && prev.includes("\n## Narrative (model-written)\n");
+	const nar = await narrative(prefix, ctx, nb, signal, prevNarr, timeoutMs, sk.topEntities, allowDelta ? narrMaxChars : 0);
 	// Provider diagnostics must not crowd out the ledger or introduce fake section headers.
 	const why = clip((nar.error ?? "n/a").replace(/\s+/g, " "), 120);
 	// a narrative over its budget keeps its head and its tail (the key facts come last), not just its head
@@ -1373,14 +1384,18 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, ti
 	if (ledgerBudget >= 120 && (sk.gen0.active.length > 0 || sk.gen0.revocations.length > 0 || sk.deadEnds.length > 0)) {
 		text = verifySummaryLedger(text, sk.gen0.active, sk.gen0.revocations, sk.deadEnds, ledgerBudget);
 	}
-	if (table) text += "\n" + table;
+	const footer = table ? "\n" + table : "";
+	text += footer;
+	const rendered = layered && text.length <= SUMMARY_HARD_CHARS ? renderAtlas(text, sk.directoryAt, sk.text.length, footer, handleRowsOf) : { text };
 	return {
 		firstKeptEntryId: p.blocks[p.cutIdx!].entryId!,
-		text,
+		...rendered,
+		...(nar.journalOffered ? { journalOffered: nar.journalOffered } : {}),
+		...(nar.journal ? { journal: nar.journal } : {}),
 		trigger: p.sumTrigger ?? "cold",
 		count: sk.users,
 		prefixTokens: p.prefixTokens,
-		summaryTokens: tok4(text),
+		summaryTokens: tok4(rendered.text),
 		llmOk: nar.ok,
 		llmError: nar.error ?? null,
 		narrativeMode: nar.ok ? "fresh" : prevNarr ? "carried" : "skeleton",

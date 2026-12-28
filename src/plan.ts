@@ -1,4 +1,5 @@
 // Pure planning: session projection -> which outputs to fold, whether to summarise, where to cut (F5-F10).
+import type { Atlas } from "./atlas.ts";
 import { computeBlockRelevance, selectSemanticCut, supersededIndices } from "./causal.ts";
 import { classifyRecoverability, type Recover } from "./classify.ts";
 import { handleFor, makePlaceholderFor, MICRO_MIN_CHARS, MICRO_SWARM_CHARS, MICRO_SWARM_COUNT, pickKeyLines, RECALL_TOOL, shortArgs } from "./placeholder.ts";
@@ -682,6 +683,7 @@ export interface Block {
 	entryId: string | null;
 	kind: "summary" | "user" | "assistant" | "toolResult" | "other";
 	msg: Any; // projected message (after edits)
+	atlas?: Atlas; // archive of directory rows, never passed to the model or priced as prompt tokens
 	raw: Any; // original message (before edits), message entries only
 	tokens: number;
 	userTurn: number; // user messages so far (inclusive)
@@ -756,7 +758,8 @@ export function buildBlocks(contextEntries: Any[], steerIds?: Set<string>): Bloc
 			for (const c of msg.content ?? []) if (c?.type === "toolCall") issued.set(c.id, asst);
 		}
 		asstOf[blocks.length] = kind === "toolResult" ? (issued.get(msg.toolCallId) ?? asst) : asst;
-		blocks.push({ idx: blocks.length, entryId: src.id ?? null, kind, msg, raw, tokens: msgs.reduce((a, m) => a + wireTokensOf(m), 0), userTurn, edited, ours, age: 0 });
+		const atlas = kind === "summary" && src.details?.by === PRODUCT && src.summary === msg?.summary ? src.details.atlas : undefined;
+		blocks.push({ idx: blocks.length, entryId: src.id ?? null, kind, msg, ...(atlas ? { atlas } : {}), raw, tokens: msgs.reduce((a, m) => a + wireTokensOf(m), 0), userTurn, edited, ours, age: 0 });
 	}
 	for (const b of blocks) if (b.kind === "toolResult") b.age = asst - asstOf[b.idx];
 	return blocks;
@@ -909,6 +912,9 @@ export interface FoldTarget {
 export interface Cut {
 	firstKeptEntryId: string;
 	text: string; // summary text: byte-identical in the request-local view and the persisted compaction
+	atlas?: Atlas;
+	journalOffered?: number;
+	journal?: { reused: number; chars: number; replaced: number; evicted: number };
 	trigger: "cold" | "valve";
 	count: number; // user requests carried verbatim in the summary
 	prefixTokens: number;

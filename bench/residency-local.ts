@@ -3,7 +3,8 @@
 import { readdirSync, createReadStream } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { SUMMARY_MARK } from "../src/summary.ts";
+import { handleRowsOf, SUMMARY_HARD_CHARS, SUMMARY_MARK } from "../src/summary.ts";
+import { renderAtlas, expandAtlas } from "../src/atlas.ts";
 import { variants, project } from "./residency.ts";
 import { meter } from "./token-meter.ts";
 
@@ -81,6 +82,39 @@ export function report(epochs: Epoch[]) {
 		epochsWithProbes: rows.filter(r => r[0].eligible).length, arms };
 }
 
+// Historical summaries predate the exact construction offsets. For this replay
+// ONLY, infer unambiguous boundaries. Count all other cases at full size.
+export function replayAtlas(epochs: Epoch[]) {
+	const counter = meter();
+	let before = 0, after = 0, links = 0, changed = 0;
+	const pairs = epochs.map(({ summary, requested }) => {
+		let view = summary;
+		const offset = (re: RegExp) => [...summary.matchAll(re)].map(m => m.index!);
+		const narr = offset(/\n## Narrative\b/g), table = offset(/\n## Folded outputs\b/g);
+		const index = offset(/\n## (?:Handle index|Entity handle directory)\b/g);
+		const start = index[0] ?? narr[0];
+		if (summary.length <= SUMMARY_HARD_CHARS && narr.length === 1 && table.length === 1 && start <= narr[0]
+			&& narr[0] < table[0] && !summary.includes("## Folded outputs (abridged")) {
+			const p = renderAtlas(summary, start, narr[0], summary.slice(table[0]), handleRowsOf);
+			if (expandAtlas(p.text, p.atlas, SUMMARY_HARD_CHARS) !== summary) throw Error("non-reversible projection");
+			view = p.text;
+			if (view !== summary) changed++;
+		}
+		const ids = new Set(handleRowsOf(summary).map(r => r.handle));
+		if ([...ids].some(h => !view.includes(h))) throw Error("link lost");
+		links += ids.size;
+		for (const h of requested) if (/^[0-9a-z]{10}$/.test(h) && summary.includes(h)) {
+			before++; if (view.includes(h)) after++;
+		}
+		counter.add(summary, view);
+		return [summary, view];
+	});
+	const t = counter.measure();
+	return { epochs: epochs.length, changed, links, directBefore: before, directAfter: after,
+		tokensBefore: pairs.reduce((n, [s]) => n + t(s), 0), tokensAfter: pairs.reduce((n, [, s]) => n + t(s), 0),
+		worse: pairs.filter(([a, b]) => t(b) > t(a)).length };
+}
+
 if (import.meta.main) {
 	const flag = (s: string) => process.argv.find(a => a.startsWith(`--${s}=`))?.slice(s.length + 3);
 	const root = flag("sessions"), since = flag("since"), split = flag("split");
@@ -88,6 +122,6 @@ if (import.meta.main) {
 	const epochs = await collect(root, since);
 	if (!epochs.length) throw Error("No eligible compactions");
 	for (const part of split ? [epochs.filter(e => e.date < split), epochs.filter(e => e.date >= split)] : [epochs]) {
-		if (part.length) console.log(JSON.stringify(report(part)));
+		if (part.length) console.log(JSON.stringify(process.argv.includes("--production") ? replayAtlas(part) : report(part)));
 	}
 }

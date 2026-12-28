@@ -4,7 +4,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { chain, readRules } from "./memory.ts";
-import { fixture, bcSearch, primaryProbes, score, zipSearch } from "./recovery.ts";
+import { fixture, bcSearch, primaryProbes, score, zipSearch as runZip } from "./recovery.ts";
+// These are alternative projections of the complete baseline, never of another projection.
+const zipSearch = (b: ReturnType<typeof fixture>, q: string[], w?: string | string[]) => runZip(b, q, w, false);
 import { journal, project, variants, unpackRequests } from "./residency.ts";
 import { meter } from "./token-meter.ts";
 import { handleFor } from "../src/placeholder.ts";
@@ -16,7 +18,7 @@ if (out) mkdirSync(out, { recursive: true });
 const counter = meter();
 const reports: ((size: (s: string) => number) => object)[] = [];
 const users = (text: string) => text.split(/(?=^## )/m).find(s => s.startsWith("## User requests"))!;
-const { text } = await chain("policy");
+const { text } = await chain("policy", 100, false);
 for (const v of variants) {
 	const { view, ids } = project(text, v);
 	assert.deepEqual(readRules(view), readRules(text));

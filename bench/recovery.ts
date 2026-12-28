@@ -76,7 +76,7 @@ export function fixture(scenario: Scenario, roundsPerCut = 5) {
 	return batches;
 }
 
-export async function zipSearch(batches: Event[][], queries: string[], writer: string | string[] = narrative) {
+export async function zipSearch(batches: Event[][], queries: string[], writer: string | string[] = narrative, memory = true) {
 	let tool: any;
 	registerRecallTool({ registerTool: (t: any) => tool = t } as any, { onRecall: () => {} });
 	const branch: any[] = [];
@@ -104,11 +104,11 @@ export async function zipSearch(batches: Event[][], queries: string[], writer: s
 		const total = prefixTokens + blocks.at(-1)!.tokens;
 		const cut = await buildCut({ blocks, calls: toolCallIndex(blocks), folds: [], cutIdx: blocks.length - 1,
 			firstKeptEntryId: "now", prefixTokens, summaryTokensPlanned: 7000, scale: UNIT, sumTrigger: "cold",
-			ctxTokens: total, ctxAfterFolds: total, userTurns: blocks.at(-1)!.userTurn }, ctx);
+			ctxTokens: total, ctxAfterFolds: total, userTurns: blocks.at(-1)!.userTurn }, ctx, undefined, undefined, memory);
 		assert.equal(cut.narrativeMode, "fresh");
 		view = cut.text;
 		if (Array.isArray(writer)) assert.ok(view.includes(response), "scripted writer payload truncated");
-		branch.push({ type: "compaction", id: `s${i}`, summary: view });
+		branch.push({ type: "compaction", id: `s${i}`, summary: view, details: { by: "pi-zip", ...(cut.atlas ? { atlas: cut.atlas } : {}) } });
 	}
 	const searches: string[] = [];
 	for (const requests of queries) {

@@ -1579,6 +1579,30 @@ for (const order of ORDERS) describe(`the typed-prompt door opens at Pi's input 
 		expect(notice.native).toBe("ok");
 	});
 
+	test("Atlas keeps compact wire bytes and merge rows across the native door and reopening the session", async () => {
+		const file = shiftedFile(240 * 60_000, 9000, sm => {
+			sm.appendMessage(user("Collect sample outputs."));
+			for (let i = 0; i < 16; i++) {
+				const id = `read-${i}`;
+				sm.appendMessage(asst([{ type: "toolCall", id, name: "read", arguments: { path: `src/sample-${i}.ts` } }], "toolUse"));
+				sm.appendMessage({ ...result(id, bulk(`sampleEvidence${i}`, 100)), toolName: "read" });
+			}
+			sm.appendMessage(asst([{ type: "text", text: "done" }]));
+		});
+		const r = await readyRig({ file });
+		await r.prompt("Continue.");
+		const cut = r.compactions[0];
+		expect(cut.details.atlas.table).toContain("sampleEvidence7");
+		expect(cut.summary).not.toContain("sampleEvidence7");
+		expect(cut.summary).toContain("sample-7.ts");
+		sendPrompt(r.sm, "Continue.");
+		expect(llm(await r.request(), false)).not.toContain("sampleEvidence7");
+		const reopened = SessionManager.inMemory(CWD, undefined, JSON.parse(JSON.stringify([r.sm.getHeader(), ...r.sm.getEntries()])));
+		const [head] = buildBlocks(reopened.buildSessionProjection().entries);
+		expect(head.atlas).toEqual(cut.details.atlas);
+		expect(head.msg.summary).toBe(cut.summary);
+	});
+
 	for (const behavior of ["steer", "followUp"] as const) test(`a ${behavior} typed while the run streams does not open the door`, async () => {
 		const r = await readyRig();
 		await r.drive(); // a run is streaming; its ready summary waits for turn_end (never a compaction inside a run)
