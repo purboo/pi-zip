@@ -59,6 +59,46 @@ const CMD_ROW = new RegExp(`^\`(.*)\` -> [^(]*\\((${W}), (${H})\\)(?: \\(×\\d+\
 const OTHER_ROW = new RegExp(`^(\\S+) (.*) \\((${W}), (${H})\\)(?: \\(×\\d+\\))?$`);
 const FILE_ROW = /^- (.*) \(([^()]*)\)$/;
 const FILE_OP = new RegExp(`^(\\S+): (${H})$`);
+// A run of reads in one directory pays for the directory/operation just once.
+// Compress only *after* admission: never buy space by removing rows, hints or handles.
+const SIMPLE_READ = new RegExp(`^- ([A-Za-z0-9_./-]{5,199}/)([A-Za-z0-9_.-]{1,128}) \\(read: (${H})\\)$`);
+const READ_DIR = /^Reads in ([A-Za-z0-9_./-]{5,199}\/): handle filename$/;
+const READ_LEAF = new RegExp(`^  (${H}) ([A-Za-z0-9_.-]{1,128})$`);
+function compactReadRuns(lines: string[]): string[] {
+	const out: string[] = [];
+	for (let i = 0; i < lines.length;) {
+		const first = SIMPLE_READ.exec(lines[i]);
+		if (!first) { out.push(lines[i++]); continue; }
+		const start = i;
+		const run: string[] = [];
+		while (i < lines.length) {
+			const m = SIMPLE_READ.exec(lines[i]);
+			if (!m || m[1] !== first[1]) break;
+			run.push(`  ${m[3]} ${m[2]}`);
+			i++;
+		}
+		if (run.length >= 6) out.push(`Reads in ${first[1]}: handle filename`, ...run);
+		else out.push(...lines.slice(start, i));
+	}
+	return out;
+}
+
+// Expand before all three wire readers so a later edit/overwrite, older handle index,
+// or another summary sees the exact same ordered (path, op, handle) tuples as before.
+function summaryLines(text: string) {
+	const lines = text.split("\n");
+	if (!text.includes("\nReads in ")) return lines;
+	let files = false, dir = "";
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (line.startsWith("## ")) { files = line === "## Files touched"; dir = ""; continue; }
+		if (!files) continue;
+		const leaf = dir && READ_LEAF.exec(line);
+		if (leaf) lines[i] = `- ${dir}${leaf[2]} (read: ${leaf[1]})`;
+		else dir = READ_DIR.exec(line)?.[1] ?? "";
+	}
+	return lines;
+}
 const TABLE_ROW = new RegExp(`^- (${H}) · (\\S+)((?: [^·]*?)?)(?: · (${W}))?(?: · (.*))?$`);
 const ENTITY_HEAD = "## Entity handle directory";
 const ENTITY_ROW = new RegExp(`^- (.+?): (${H})(?: \\[prev ([0-9a-z ]+)\\])? ×(\\d+) \\(([^)]+)\\)$`);
@@ -94,7 +134,7 @@ const indexLine = (r: IndexRow) => `- ${r.handle} · ${r.tool}${r.args ? " " + r
 export function handleRowsOf(text: string | null): IndexRow[] {
 	const rows: IndexRow[] = [];
 	let sec = "";
-	for (const line of (text ?? "").split("\n")) {
+	for (const line of summaryLines(text ?? "")) {
 		if (line.startsWith("## ")) {
 			sec = line;
 			continue;
@@ -129,7 +169,7 @@ function prevHandlesNewestFirst(text: string | null): IndexRow[] {
 	const oldFirst: IndexRow[] = [];
 	const newFirst: IndexRow[] = [];
 	let sec = "";
-	for (const line of (text ?? "").split("\n")) {
+	for (const line of summaryLines(text ?? "")) {
 		if (line.startsWith("## ")) {
 			sec = line;
 			continue;
@@ -256,7 +296,7 @@ export function parseSummary(text: string | null): ParsedSummary {
 	if (!text) return out;
 	// occurrences in text order; in the older nested format the nested (older) copy of a section comes first, so order = oldest first
 	const occ: Array<{ key: string; lines: string[]; indented?: boolean }> = [{ key: "free", lines: [] }];
-	for (const line of text.split("\n")) {
+	for (const line of summaryLines(text)) {
 		if ((line.trim() === SUMMARY_MARK && !/^\s/.test(line)) || COVERS_ROW.test(line)) continue;
 		const hit = line.startsWith("## ") ? SECTIONS.find(([re]) => re.test(line)) : undefined;
 		if (hit) {
@@ -1114,7 +1154,7 @@ export function skeleton(prefix: Block[], previous: string | null, tableText = "
 	}
 	out.push(mu.lines.some((l) => /^\d+\. ≈ /.test(l)) ? USERS_HEAD_SHORT : USERS_HEAD);
 	out.push(...(mu.lines.length ? mu.lines : [NONE_ROW]));
-	out.push(...list("## Files touched", mf, "older omitted"));
+	out.push(...list("## Files touched", { ...mf, kept: compactReadRuns(mf.kept) }, "older omitted"));
 	const dirs = [...new Set([...prev.cmdDirs, ...usedDirs])]; // every dir any row leaves out (at most one: strippableCdDirs)
 	out.push(...list(cmdsHead(dirs), mc, "older omitted"));
 	if (mo.kept.length) out.push(...list("## Other tool calls (time, handle)", mo, "older omitted"));

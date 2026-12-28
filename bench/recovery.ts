@@ -135,6 +135,8 @@ export function score({ searches, view }: Arm, probes: Probe[]) {
 	const count = (test: (s: string, fact: string) => boolean) => probes.filter(({ fact }, i) => fact && test(searches[i], fact)).length;
 	return {
 		visible: count((_, f) => view.includes(f)), hits: count((s, f) => s.includes(f)), hits1600: count((s, f) => s.slice(0, 1600).includes(f)),
+		// Subset of hits, not an extra credit. A possible spelling is not a strict match.
+		spellingLeads: count((s, f) => s.includes(f) && s.includes('"partial":"spelling candidate, verify scope"')),
 		total: count(() => true), emptyOnAbsent: probes.filter(({ fact }, i) => !fact && /No match\.|No blocks matched/.test(searches[i])).length,
 		absent: probes.filter(p => !p.fact).length, viewChars: view.length, searchChars: searches.reduce((sum, s) => sum + s.length, 0),
 	};
@@ -173,6 +175,9 @@ if (import.meta.main) {
 				...(wide ? { expanded: score(wide, probes), expandedAlternate: score({ view, searches: bc.expanded.slice(probes.length) }, alternate) } : {}),
 				...(label === "bc" ? { version: bc.version, blocks: Object.keys(bc.originals).length, archiveHits: probes.filter(p => p.fact && Object.values(bc.originals).some(s => s.includes(p.fact!))).length } : {}),
 				...(model ? { reader: read(model, primary, probes) } : {}),
+				...(model && scenario === "overflow" && process.argv.includes("--read-aliases") ? {
+					aliasReader: read(model, { view, searches: [...searches.slice(probes.length), ...searches.slice(literal.length, probes.length)] }, [...aliases, ...probes.slice(literal.length)]),
+				} : {}),
 				...(model && wide ? { expandedReader: read(model, wide, probes, Infinity) } : {}),
 			};
 			console.log(JSON.stringify(report));

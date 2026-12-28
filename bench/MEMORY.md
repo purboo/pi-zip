@@ -83,4 +83,22 @@ GPT-6.3 Astra and Gemini 4 Neon Low independently gave the same scores on these 
 
 `recovery-live.ts` separately runs the local pi-zip code in actual Pi sessions with the terminal state rehydrated from a **100-cut** synthetic chain. It rewrites handles for the new entry IDs, checks that four answers are absent, and permits only `zip_recall`. The model chooses its own lookups. In a smoke test, both models got six values and one unknown right. Astra made two tool calls (one run had a tool error and recovered; another had no errors), Neon made three. These are individual observations, not a BC comparison. Repeated model runs, naturally triggered cuts, mixed-language sessions and a held-out set are still needed.
 
+## Follow-up: cues, spelling and compact read runs
+
+The paired figures above are the pre-cue prototype (`f40148c`); rerunning on current code should give different view sizes and alternate search scores. Use the same BC installation as above.
+
+```sh
+bun bench/cues.ts
+bun bench/recovery.ts --bc="$BC" --out="$D/new-pair"
+# Optional, billable. The control suppresses just the returned cue, not the tool or history.
+bun bench/recovery-live.ts --cue --control provider/model
+bun bench/recovery-live.ts --cue provider/model
+bun bench/recovery.ts --bc="$BC" --only=overflow --read-aliases --reader=provider/model
+```
+
+* **Cues:** `bench/cues.ts` evaluates 20 independent questions on two synthetic histories, resetting to the same boundary for each question. A useful cue must actually retrieve the target evidence. Of nine questions needing hidden history, eight had useful cues. The single-word license question did not trigger. None of eleven negative controls triggered. The longest suggestion was 123 characters. This is not a measure of natural cue frequency; in a real session, one visible suggestion suppresses further cues until it leaves the kept tail.
+* **Autonomous smoke test:** `--cue` asks only which city the western hub is in. On the 100-cut state, Astra used 4 calls (one tool error) in the control and 1 with the cue. Neon used 5 and 4 respectively. Both models answered correctly in both runs. Single observations on one question do not establish savings or accuracy uplift. The control uses `bench/no-cue.ts`, never a production flag.
+* **Reworded queries:** of six known overflow aliases, pi-zip retrieved the target quotation for 3/6 before, 6/6 now (three literal and three explicitly tentative spelling candidates); BC 0.1.219 returned 4/6 in each query's own snippet. With `--read-aliases`, each model got 9/9 on both arms including the three unknowns: some answers are also present in other snippets or the view. These are development probes, not unseen synonyms. This does not establish superiority on real tasks.
+* **Dense read runs:** the three views in table order fell from 9,756 / 9,768 / 9,784 to 8,831 / 8,843 / 8,859 code units. The 118 decoded handle rows (including repeated mentions) and parsed file operations per view compared equal. All three fixtures use the same repeated read pattern, so this is one compression example, not three independent estimates. Sparse reads and edits stay in their original format. BC still had the smaller view (2,474). These sizes exclude live suggestions, tool descriptions and retrieval results.
+
 Design references: [LongMemEval](https://arxiv.org/abs/2410.10813) separates updates, temporal reasoning, and abstention; [LoCoMo](https://arxiv.org/abs/2402.17753) motivates tracking event histories; [Lost in the Middle](https://arxiv.org/abs/2307.03172) motivates checking the reader separately. No published datasets or scores are reused here.

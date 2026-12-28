@@ -125,7 +125,7 @@ zip_recall({ grep: "ECONNREFUSED" })     // no handle: searches every earlier to
 zip_recall({ requests: "build owner|release date" }) // earlier user statements on this branch
 ```
 
-`requests` searches prior user messages, not tool outputs. It returns historical quotes, newest first, so the model can check what you actually said even when the summary left it out. No new database or configuration is needed. This requires the `zip_recall` tool and the original entries on the current branch. A search result is not a guarantee that a statement still applies.
+`requests` searches prior user messages, not tool outputs. It returns historical quotes, newest first, so the model can check what you actually said even when the summary left it out. On a literal miss it can flag a possible spelling variant. After compaction pi-zip can also suggest a search when a question names a topic missing from the summary. The suggestion uses words from the current prompt, not old instructions. No new database or configuration is needed. This requires `zip_recall` and the original entries on the current branch. Results are evidence, not a guarantee that a statement still applies.
 
 Recall of tool outputs is exact, paged and also reaches outputs from before a summary or compaction. When a tool allowlist hides `zip_recall`, the same originals are written on demand to files under `~/.cache/pi-zip/recall/` for `read`, `grep` or `bash`. Paging, search rules, recall files and their privacy are in [docs/details.md](https://github.com/purboo/pi-zip/blob/master/docs/details.md#recall).
 

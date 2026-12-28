@@ -6,6 +6,7 @@ import { handleFor, RECALL_TOOL, shortArgs } from "./placeholder.ts";
 import { commandRecallHandles, parseRecallPath } from "./recallfile.ts";
 import { measure, recallCallLine, recallResultLines, type RecallSectionInfo } from "./ui.ts";
 import { type Any, clamp, clip, safeSlice, textOf } from "./util.ts";
+import { spellingLead, type SpellingRow } from "./spelling.ts";
 
 const RECALL_PAGE_CHARS = 20_000; // default page
 const SEARCH_PAGE_CHARS = 8_000; // default page of grep without a handle: a broad pattern over every output stays small (search results are never folded)
@@ -708,7 +709,7 @@ export function recalledHandlesFromBranch(branch: Any[]): Set<string> {
 	return out;
 }
 
-function requestQuote(text: string, lower: string, term: string, turn: number, partial = false): string {
+function requestQuote(text: string, lower: string, term: string, turn: number, partial?: string): string {
 	// Map the offset back to the original for Unicode lowercasing that expands a character.
 	let at = lower.indexOf(term);
 	if (lower.length !== text.length) {
@@ -722,17 +723,17 @@ function requestQuote(text: string, lower: string, term: string, turn: number, p
 	}
 	const start = Math.max(0, Math.min(at - 120, text.length - 512));
 	const quote = safeSlice(text, start, start + 512);
-	return JSON.stringify({ turn, ...(partial ? { partial: "newer, possibly unrelated" } : {}), ...(quote.length < text.length ? { excerpt: true } : {}), quote });
+	return JSON.stringify({ turn, ...(partial ? { partial } : {}), ...(quote.length < text.length ? { excerpt: true } : {}), quote });
 }
 
 function requestGroup(query: string) {
 	if (!/[\p{L}\p{N}]/u.test(query)) throw new Error("Use literal keywords for each request search.");
 	const terms = [...new Set(query.trim().toLowerCase().split(/\s+/))];
 	if (terms.length > 12) throw new Error("Use at most 12 keywords per request search.");
-	return { terms, count: 0, rows: [] as string[], frequency: terms.map(() => 0), newer: new Map<number, { turn: number; line: string }>(), truncated: false };
+	return { terms, count: 0, rows: [] as string[], frequency: terms.map(() => 0), newer: new Map<number, { turn: number; line: string }>(), truncated: false, lead: "", attempts: 0 };
 }
 
-function matchRequest(group: ReturnType<typeof requestGroup>, text: string, lower: string, n: number, batch: boolean) {
+function matchRequest(group: ReturnType<typeof requestGroup>, text: string, lower: string, n: number, batch: boolean, row: SpellingRow) {
 	const { terms, rows, frequency, newer } = group;
 	const hits: number[] = [];
 	for (let j = 0; j < terms.length; j++) {
@@ -745,7 +746,12 @@ function matchRequest(group: ReturnType<typeof requestGroup>, text: string, lowe
 		// one candidate per keyword, not copies of the branch or a global index.
 		if (!rows.length && hits.length === terms.length - 1) {
 			for (const j of hits) if (!newer.has(j) && terms[j].length >= 2) {
-				newer.set(j, { turn: n, line: requestQuote(text, lower, terms[j], n, true) });
+				newer.set(j, { turn: n, line: requestQuote(text, lower, terms[j], n, "newer, possibly unrelated") });
+			}
+			// Bounded extra work. Discard the lead if a literal hit turns up further back.
+			if (!group.lead && group.attempts++ < 1024) {
+				const word = spellingLead(terms, lower, row);
+				if (word) group.lead = requestQuote(text, lower, word, n, "spelling candidate, verify scope");
 			}
 		}
 		return;
@@ -755,7 +761,8 @@ function matchRequest(group: ReturnType<typeof requestGroup>, text: string, lowe
 	if (!batch || rows.length < 2) rows.push(requestQuote(text, lower, terms[0], n));
 }
 
-function requestEvidence({ count, rows, truncated, newer, frequency }: ReturnType<typeof requestGroup>) {
+function requestEvidence({ count, rows, truncated, newer, frequency, lead }: ReturnType<typeof requestGroup>) {
+	if (!count) return lead;
 	// A name that co-occurs with the full query >= 2/3 of the time can flag a
 	// wording change. Never promote the candidate to a match or a live instruction.
 	// Without repeated support, or with incomplete frequencies, prefer abstention.
@@ -790,7 +797,8 @@ export function searchRequests(branch: Any[], query: string, opts: { offset?: un
 		if (n === latest || !e.id || edited.has(e.id)) continue;
 		const text = textOf(e.message.content);
 		const lower = text.toLowerCase();
-		for (const group of groups) if (!group.truncated) matchRequest(group, text, lower, n, batch);
+		const row: SpellingRow = {};
+		for (const group of groups) if (!group.truncated) matchRequest(group, text, lower, n, batch, row);
 		if (groups.every(g => g.truncated)) break;
 	}
 	const matched = groups.reduce((sum, g) => sum + g.count, 0);
@@ -825,7 +833,7 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 		parameters: {
 			type: "object",
 			properties: {
-				requests: { type: "string", description: "Search earlier user messages on this branch, even before compaction. All keywords (space-separated, literal, ignore case); may flag a newer partial match. Batch up to 8 queries with | (newest two excerpts each). Use alone or with offset/limit." },
+				requests: { type: "string", description: "Search this branch's earlier user statements, even before compaction. Literal words ANDed, ignore case. A partial or spelling lead is not a match. Batch up to 8 queries with | (latest two each). Use alone or with offset/limit." },
 				handle: { type: "string", description: "A handle from a folded block's marker line or a summary" },
 				handles: { type: "array", items: { type: "string" }, description: "Optional batch: several handles at once; each is returned as its own labelled section" },
 				grep: { type: "string", description: "Optional: only lines matching this case-insensitive regular expression, with line numbers (applied to every handle). Without any handle: searches every earlier tool output of the session" },

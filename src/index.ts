@@ -4,6 +4,7 @@ import type { Any } from "./util.ts";
 import { type NoticeData, registerZipCommand, renderNotice } from "./notice.ts";
 import { RECALL_TOOL } from "./placeholder.ts";
 import { registerRecallTool } from "./recall.ts";
+import { historyCue } from "./cue.ts";
 import { parseRecallPath } from "./recallfile.ts";
 import { NOTICE_CUSTOM, Zip } from "./run.ts";
 import { markFirstLine, measure, recallCallLine, renderCard, renderState, setMeasure } from "./ui.ts";
@@ -151,7 +152,8 @@ export default function piZip(pi: ExtensionAPI) {
 		checkRecall(ctx);
 		zip.refreshFolded(ctx);
 		await zip.beforeAgentStart(ctx, e);
-		return undefined;
+		// Append a bounded suggestion through Pi, never rewrite a cached prefix.
+		return zip.active() ? historyCue(e, ctx, () => pi.getActiveTools()) : undefined;
 	});
 	// answers only the compaction pi-zip itself just asked for; every other compaction (Pi's, /compact, other extensions') gets undefined
 	pi.on("session_before_compact", (e) => zip.sessionBeforeCompact(e));

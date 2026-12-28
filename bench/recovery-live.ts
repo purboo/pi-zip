@@ -9,9 +9,11 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { handleFor } from "../src/placeholder.ts";
 import { fixture, zipSearch } from "./recovery.ts";
 
-const question = "From our earlier messages, give the western hub name, signed release version, license identifier, allocator name, day cross checks ran, retry budget with unit and eastern hub name. No guessing. Return only a JSON array of seven strings in that order, using null for anything not established.";
-const expected = ["Aspen", "4.93.6", "EPL-2.0", "scarlet pool", "Thursday", "310 ms", null];
-const models = process.argv.slice(2);
+const cue = process.argv.includes("--cue");
+const control = process.argv.includes("--control");
+const question = cue ? "Which city is our western hub? Return only a JSON array containing its name, or [null] if unknown." : "From our earlier messages, give the western hub name, signed release version, license identifier, allocator name, day cross checks ran, retry budget with unit and eastern hub name. No guessing. Return only a JSON array of seven strings in that order, using null for anything not established.";
+const expected = cue ? ["Aspen"] : ["Aspen", "4.93.6", "EPL-2.0", "scarlet pool", "Thursday", "310 ms", null];
+const models = process.argv.slice(2).filter(a => a !== "--cue" && a !== "--control");
 if (!models.length) throw new Error("bun bench/recovery-live.ts provider/model [...]");
 const run = await zipSearch(fixture("overflow", 1), []);
 
@@ -35,7 +37,7 @@ function play(dir: string, model: string) {
 	assert.ok(visible.includes("310 ms"));
 	const r = spawnSync("pi", ["-p", "--mode", "json", "--model", model, "--thinking", "low", "--session", sm.getSessionFile()!, "--session-dir", dir,
 		"--tools", "zip_recall", "--no-mcp", "--no-extensions", "--no-skills", "--no-context-files", "--no-themes", "--no-prompt-templates",
-		"-e", resolve(import.meta.dir, "../src/index.ts"), question], { cwd: dir, timeout: 120_000, encoding: "utf8", maxBuffer: 16_000_000 });
+		"-e", resolve(import.meta.dir, control ? "./no-cue.ts" : "../src/index.ts"), question], { cwd: dir, timeout: 120_000, encoding: "utf8", maxBuffer: 16_000_000 });
 	if (r.error || r.status !== 0) throw r.error ?? new Error(r.stderr || `exit ${r.status}`);
 	let calls = 0, errors = 0, chars = 0, rounds = 0, answer = "";
 	for (const line of r.stdout.trim().split("\n")) {
@@ -59,7 +61,9 @@ function play(dir: string, model: string) {
 	}
 	const answers = JSON.parse(answer.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
 	assert.ok(Array.isArray(answers) && answers.length === expected.length);
-	return { model, calls, errors, rounds, chars, answers, correct: expected.filter((value, i) => answers[i] === value).length };
+	const cues = SessionManager.open(sm.getSessionFile()!).getBranch().filter(e => e.type === "custom_message" && e.customType === "pi-zip/history-cue");
+	if (cue) assert.equal(cues.length, control ? 0 : 1, "unexpected automatic search cue count");
+	return { model, control, cues: cues.length, calls, errors, rounds, chars, answers, correct: expected.filter((value, i) => answers[i] === value).length };
 }
 
 for (const model of models) {
