@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.0
+
+- **Bridge: find the question behind a short reply.** `zip_recall({ dialogue: "name|topic|alternate wording" })` ranks earlier exchanges on this branch. It returns up to three candidates with the speakers labeled separately. A newer reply can challenge an exact older one. This is a lead, not a decision or an instruction.
+- Lookup runs locally on demand. No new configuration, persisted index, dependency or query-writing model. Existing `requests`, `notes` and tool-output lookups keep their literal contracts. The recall ledger records only aggregate dialogue counts and the scan-limit flag for this mode, not the query or quotes.
+- New replay and live Pi checks distinguish retrieval, reader accuracy and autonomous tool use. See `bench/BRIDGE.md` in the source repository for results and limits.
+
 ## 0.11.0
 
 - **Atlas:** compact redundant output-directory rows in the model view; keep a checked, reversible copy of the changed directory sections in Pi's compaction details for future merges. Preserve links, disambiguators, errors and recent hints. No external index or service.

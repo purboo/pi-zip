@@ -83,7 +83,7 @@ export function historyCue(event: Any, ctx: Any, tools: () => string[]) {
 		if (!query) return;
 		return { message: {
 			customType: CUE, display: false,
-			content: `[Earlier user context may be missing. Check ${RECALL_TOOL}({requests:${JSON.stringify(query)}}) for updates before relying on memory.]`,
+			content: `[Earlier context may be missing. Use ${RECALL_TOOL}({requests:${JSON.stringify(query)}}) for user updates OR dialogue for prior answers.]`,
 		} };
 	} catch { return; } // never block the prompt on an optional hint
 }

@@ -13,6 +13,7 @@ import { applyPlanToMessages, buildBlocks, compactionRoom, countUserTurns, extra
 import { applyLazyLens } from "./lens.ts";
 import { handleFor, PH_MARK, RECALL_TOOL } from "./placeholder.ts";
 import { branchOutputs, recalledHandlesFromBranch, resolveHandlesInBranch } from "./recall.ts";
+import type { DialogueStats } from "./dialogue.ts";
 import { cleanupRecall, commandNamesRecall, fileRecallFor, materialize, parseRecallPath, recallRoot, recallRootShown, rewriteCommand, sidDir, type FileRecall } from "./recallfile.ts";
 import { buildCut } from "./summary.ts";
 import { type Any, attempt, COMMIT_CUSTOM, envInt, PRODUCT, textOf, tok4, tokensOf } from "./util.ts";
@@ -1867,11 +1868,11 @@ export class Zip implements ZipControl {
 		this.prevKey = pend.key;
 	}
 
-	onRecall = (handles: string[], chars: number, entryIds: (string | null)[]) => {
+	onRecall = (handles: string[], chars: number, entryIds: (string | null)[], dialogue?: DialogueStats) => {
 		for (const h of handles) this.recalled.add(h);
 		this.stats.recalls += handles.length;
 		this.stats.recallChars += chars;
-		this.ledger({ type: "recall", handles, chars, entryIds });
+		this.ledger({ type: "recall", handles, chars, entryIds, ...(dialogue ? { dialogue } : {}) });
 	};
 
 	// ---- /zip --------------------------------------------------------------------------------------------------

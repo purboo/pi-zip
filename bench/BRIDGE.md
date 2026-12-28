@@ -60,6 +60,36 @@ bun bench/bridge-reader.ts --blind --reader=provider/model --reverse
 
 The two readers face the same 60 questions, **not** 120 independent tests. Inputs are o200k_base counts of the JSON reading payload only: no instructions, key generation, tool schemas, resident context, output, caching, latency or billing. Quoted-result length is a property of the output format too. Some values occur in more than one record. `ungrounded` catches only a missing literal answer for a non-null success, not wrong attribution. Default `bc` wins the single-key comparison. The post-hoc variant and `bc3` split wins across models. All three-key arms got all 14 negatives right per reader on these fixtures, not a safety guarantee.
 
-**Do not ship yet.** Preserve exact lookup and paging, isolate speakers and edited/forked content, measure bounded window extraction on long replies, and price CPU at realistic branch lengths. Test stale decisions and false referrals on a fresh, independently authored set. Most importantly, measure whether the calling agent can generate useful alternate keys *in the existing tool call* without a separate rewrite request. No lexical ranking can locate an unknown synonym if none of the query terms provide a link.
+**At the prototype stage:** preserve exact lookup and paging, isolate speakers and edited/forked content, measure bounded window extraction on long replies, and price CPU at realistic branch lengths. Test stale decisions and false referrals on a fresh, independently authored set. Most importantly, measure whether the calling agent can generate useful alternate keys *in the existing tool call* without a separate rewrite request. No lexical ranking can locate an unknown synonym if none of the query terms provide a link.
+
+## 3. Extension implementation and live tool choice (0.12.0)
+
+`src/dialogue.ts` is the bounded implementation, not the prototype above. It works directly from a session branch, filters edits and incomplete pairs, and windows long messages. For the two frozen three-key payloads above, `--production` adds the shipped search function with a fresh user turn. On the same questions, Astra scored 53/60 (5,430 input tokens), Neon 53/60 (5,038). The three-search BC reference above scored 52/60 and 55/60. These are different result formats, not equal-cost or autonomous comparisons. The 60 questions are development data.
+
+```sh
+# Frozen query keys, live paid reader. Omit --reader for retrieval statistics only.
+for mode in rewrite blind; do
+  bun bench/bridge-reader.ts --$mode --keys=bench/bridge-replay/astra-$mode.jsonl \
+    --production --only=dialogue --reader=provider/model
+ done
+
+# Autonomous experiment, billable. Baseline uses the same current harness and old extension.
+D=$(mktemp -d)
+git archive v0.11.0 src package.json | tar -x -C "$D"
+ln -s "$(realpath node_modules)" "$D/node_modules"
+bun bench/dialogue-live.ts provider/model --ext="$D/src/index.ts"
+bun bench/dialogue-live.ts provider/model
+```
+
+The live harness starts a fresh Pi process per question with only `zip_recall`. It seeds 100 synthetic exchanges, appends a fixed neutral compaction and verifies the reports are not visible. No search keys or tool-use requirement in the prompt, no separate query writer. The model chooses the calls, keywords, follow-ups and answer. A single attempt per question per arm in this comparison; exploratory smoke cases were also used during development. A model round here means a completed assistant message including tool-use messages; parallel calls can share a round. Characters count successful tool results only. `supported` is a weak substring check, not an entailment judge. The scope negative is scored by abstention.
+
+| live, 8 questions per model | correct | assistant rounds | tool calls | tool errors | returned chars |
+|---|---:|---:|---:|---:|---:|
+| 0.11.0 Astra | 5 | 34 | 26 | 2 | 6,827 |
+| 0.12.0 Astra | 8 | 23 | 15 | 2 | 4,299 |
+| 0.11.0 Neon | 8 | 30 | 50 | 1 | 19,391 |
+| 0.12.0 Neon | 8 | 31 | 33 | 0 | 12,107 |
+
+Both models attempted `dialogue` first on all eight questions. Two Astra calls combined incompatible modes (`grep` and `dialogue`), were rejected and retried. The vocabulary-gap case required fallback searches; in particular Neon made ten calls there. This is **not** a claim of one model turn per task, an improvement on every reader or verified production savings. No extra model call occurs *inside* the search. These runs used actual Pi 1.10.0 and synthetic messages, not a test of tool choice among all installed tools, real compaction scheduling, real user sessions, or an autonomous BC comparison.
 
 Related work: [LongMemEval](https://arxiv.org/abs/2410.10813) separates indexing, retrieval and reading; [Rewrite–Retrieve–Read](https://arxiv.org/abs/2305.14283) examines the query–evidence gap. This local experiment does not reproduce either system or train a rewriter.

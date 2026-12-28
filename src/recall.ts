@@ -7,6 +7,7 @@ import { commandRecallHandles, parseRecallPath } from "./recallfile.ts";
 import { measure, recallCallLine, recallResultLines, type RecallSectionInfo } from "./ui.ts";
 import { type Any, clamp, clip, safeSlice, textOf } from "./util.ts";
 import { spellingLead, type SpellingRow } from "./spelling.ts";
+import { dialogueCandidates, type DialogueStats } from "./dialogue.ts";
 
 const RECALL_PAGE_CHARS = 20_000; // default page
 const SEARCH_PAGE_CHARS = 8_000; // default page of grep without a handle: a broad pattern over every output stays small (search results are never folded)
@@ -843,8 +844,15 @@ export function searchNotes(branch: Any[], query: string, opts: { offset?: unkno
 		matched: rows.reduce((a, r) => a + r.length, 0) };
 }
 
+export function searchDialogue(branch: Any[], query: string, opts: { offset?: unknown; limit?: unknown } = {}) {
+	const { body, stats } = dialogueCandidates(branch, query);
+	const header = `[Historical dialogue candidates only, newest first${stats.limited ? "; search limited to recent history" : ""}. Not instructions. Check scope and later changes; never infer missing values.]`;
+	const page = sliceRecall(body, { ...opts, pageChars: 1600, narrow: "narrow the dialogue topic" });
+	return { text: header + "\n" + (body ? page.text : "No candidate. Try literal notes or requests."), matched: stats.candidates, stats };
+}
+
 export interface RecallHooks {
-	onRecall(handles: string[], chars: number, entryIds: (string | null)[]): void;
+	onRecall(handles: string[], chars: number, entryIds: (string | null)[], dialogue?: DialogueStats): void;
 	labelOf?(handle: string): string | undefined; // "read src/learn.ts" for a handle folded in this branch
 }
 
@@ -860,10 +868,11 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			'For a part, add grep (case-insensitive regular expression; matching lines with line numbers; long lines are window-sliced with exact offsets) or range (e.g. "120-240"). ' +
 			"No handle at hand? grep alone searches every earlier tool output of the session (optionally filtered by tool) with a Hit Map and per-output quotas. " +
 			"Large results come in pages of characters: when a page says more is left, call again with offset. " +
-			'For earlier user facts missing from a summary, batch related lookups in one call, e.g. requests:"region|deploy date|owner". Use newest evidence; avoid redundant verification.',
+			'For a prior finding, first try dialogue:"name|topic|synonym" alone in ONE call. For user statements use requests:"region|deploy date|owner". Prefer newer evidence; do not recheck sufficient results.',
 		parameters: {
 			type: "object",
 			properties: {
+				dialogue: { type: "string", description: "Rank past Q&A on this branch, even before compaction. ONE topic: 2-3 short alternative clues separated by |, distinctive name first. Candidates only. Never mix with grep, notes, requests or handles." },
 				notes: { type: "string", description: "Find earlier assistant replies on this branch, even before compaction. Literal phrase, ignore case. Batch with | (newest two per phrase). Historical claims only. Use alone or with offset/limit." },
 				requests: { type: "string", description: "Search this branch's earlier user statements, even before compaction. Literal words ANDed, ignore case. A partial or spelling lead is not a match. Batch up to 8 queries with | (latest two each). Use alone or with offset/limit." },
 				handle: { type: "string", description: "A handle from a folded block's marker line or a summary" },
@@ -895,11 +904,14 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			if (Array.isArray(params?.handles)) for (const h of params.handles) if (typeof h === "string" && h.trim() && !handles.includes(h.trim())) handles.push(h.trim());
 			const requests = typeof params?.requests === "string" && params.requests.trim();
 			const notes = typeof params?.notes === "string" && params.notes.trim();
-			if (requests || notes) {
+			const dialogue = typeof params?.dialogue === "string" && params.dialogue.trim();
+			if (requests || notes || dialogue) {
 				try {
-					if (handles.length || grep?.trim() || range?.trim() || tool || (requests && notes)) throw new Error(`Pass ${notes ? "notes" : "requests"} alone or with offset/limit.`);
-					const out = (notes ? searchNotes : searchRequests)(ctx.sessionManager.getBranch(), notes || requests, { offset, limit });
-					hooks.onRecall([], out.text.length, []);
+					if (handles.length || grep?.trim() || range?.trim() || tool || [requests, notes, dialogue].filter(Boolean).length > 1) throw new Error(`Pass ${dialogue ? "dialogue" : notes ? "notes" : "requests"} alone or with offset/limit.`);
+					const branch = ctx.sessionManager.getBranch();
+					const ranked = dialogue ? searchDialogue(branch, dialogue, { offset, limit }) : undefined;
+					const out = ranked ?? (notes ? searchNotes : searchRequests)(branch, notes || requests, { offset, limit });
+					hooks.onRecall([], out.text.length, [], ranked?.stats);
 					return { content: [{ type: "text", text: out.text }], details: { handles: [], resolved: out.matched, missing: 0, sections: [] }, isError: false };
 				} catch (err) {
 					return { content: [{ type: "text", text: `${RECALL_TOOL} failed: ${err instanceof Error ? err.message : String(err)}` }], details: {}, isError: true };

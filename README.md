@@ -124,11 +124,14 @@ zip_recall({ handle: "k3f9a0x1qz", range: "120-240" })
 zip_recall({ grep: "ECONNREFUSED" })     // no handle: searches every earlier tool output
 zip_recall({ requests: "build owner|release date" }) // earlier user statements on this branch
 zip_recall({ notes: "calibration report" })          // text of earlier completed assistant replies
+zip_recall({ dialogue: "Cantor|capacity|queue" })   // ranked question/answer pairs for one topic
 ```
 
 `requests` searches prior user messages, not tool outputs. It returns historical quotes, newest first, so the model can check what you actually said even when the summary left it out. On a literal miss it can flag a possible spelling variant. After compaction pi-zip can also suggest a search when a question names a topic missing from the summary. The suggestion uses words from the current prompt, not old instructions. No new database or configuration is needed. This requires `zip_recall` and the original entries on the current branch. Results are evidence, not a guarantee that a statement still applies.
 
 Recall of tool outputs is exact, paged and also reaches outputs from before a summary or compaction. When a tool allowlist hides `zip_recall`, the same originals are written on demand to files under `~/.cache/pi-zip/recall/` for `read`, `grep` or `bash`. Paging, search rules, recall files and their privacy are in [docs/details.md](https://github.com/purboo/pi-zip/blob/master/docs/details.md#recall).
+
+`dialogue` finds a short answer by the question that prompted it. For example, if you asked about the Cantor queue and the answer was just "427 jobs", the model can look up both together. It can give two or three clues for one topic in the same tool call. Results are up to three **candidates**, newest first, with the two speakers labeled. Check the scope and any later corrections. This bounded, local search needs some shared wording; it does not make another model request or build a database.
 
 `notes` searches for literal phrases in completed assistant replies, not thinking, tools or user messages. Use it for older findings that no longer fit in the summary. The model may have been wrong or you may have changed your mind since then: check your latest instructions before acting on an old answer.
 

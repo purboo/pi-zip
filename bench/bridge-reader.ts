@@ -7,7 +7,7 @@ import { indexOfQuestion, type Exchange } from './bridge.ts';
 import { probes as known, dialogue, padded } from './bridge-cases.ts';
 import { blindCases } from './bridge-blind.ts';
 import { bcSearch, zipSearch } from './recovery.ts';
-import { searchNotes } from '../src/recall.ts';
+import { searchDialogue, searchNotes } from '../src/recall.ts';
 import { meter } from './token-meter.ts';
 
 // Separate experiment, NOT the notes contract. Attach the prompt as an explicitly
@@ -91,6 +91,10 @@ if (import.meta.main) {
 		arms.set('bc-short', bc.searches.slice(probes.length));
 	}
 	if (wide.some((s, i) => s !== full[i])) arms.set('bc-wide', wide);
+	if (process.argv.includes('--production')) {
+		const current = { type: 'message', id: 'current', message: { role: 'user', content: 'Recall earlier findings.' } };
+		arms.set('dialogue', keys.map(g => searchDialogue([...zip.branch, current], g.join('|')).text));
+	}
 	const counts = meter();
 	const experiments = [...arms].map(([arm, searches]) => {
 		const tasks = probes.map(({question}, i) => ({ question, evidence: searches[i] }));
