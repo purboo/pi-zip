@@ -20,13 +20,15 @@ const call = (tool, args) => api.executeAnthropicProxyTool(tool, args, ctx);
 // Keep a neutral, unscored tail so BC's default protected recent zone stays intact.
 const tail = Array.from({ length: 8 }, (_, i) => ({ id: `tail${i}`, role: i % 2 ? "assistant" : "user", contentType: "text", text: "... ".repeat(1000) }));
 let end = 0, visible;
-for (const batch of batches) {
+if (Array.isArray(narrative)) assert.equal(narrative.length, batches.length);
+for (const [i, batch] of batches.entries()) {
 	end += batch.length;
 	ctx.messages = [...messages.slice(0, end), ...tail];
 	const turn = core.processTurn({ config, state: session.state, messages: ctx.messages });
 	session.state = turn.state;
 	const refs = session.state.messageRefs.byRaw;
-	const args = { topic: "Measurements", content: [{ startRef: refs[batch[0].id], endRef: refs[batch.at(-1).id], summary: narrative }] };
+	const summary = Array.isArray(narrative) ? narrative[i] : narrative;
+	const args = { topic: "Measurements", content: [{ startRef: refs[batch[0].id], endRef: refs[batch.at(-1).id], summary }] };
 	const receipt = call("compress", args);
 	assert.equal(receipt.blocksCreated, 1, receipt.text);
 }

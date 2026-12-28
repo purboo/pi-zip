@@ -1,5 +1,7 @@
 # Memory Survival: production serializer, controlled writer, optional live reader
 
+Follow-up: [Residency, retrieval cost and assistant-only evidence](RESIDENCY.md) measures the size / lookup trade-off separately from survival.
+
 What survives repeated compaction even when the narrative model does not remember it? Can a reader use it, and does it know when a value is missing? These are different questions. This bench measures both, separately. It is not a replay of 100 real model conversations, a compression trigger test, or a comparison against other packages.
 
 ## Reproduce

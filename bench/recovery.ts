@@ -76,13 +76,15 @@ export function fixture(scenario: Scenario, roundsPerCut = 5) {
 	return batches;
 }
 
-export async function zipSearch(batches: Event[][], queries: string[]) {
+export async function zipSearch(batches: Event[][], queries: string[], writer: string | string[] = narrative) {
 	let tool: any;
 	registerRecallTool({ registerTool: (t: any) => tool = t } as any, { onRecall: () => {} });
 	const branch: any[] = [];
 	let view = "";
-	const ctx = { model: { id: "fixture" }, modelRegistry: { complete: async () => ({ stopReason: "stop", content: [{ type: "text", text: narrative }] }) } };
+	if (Array.isArray(writer)) assert.equal(writer.length, batches.length);
 	for (const [i, batch] of batches.entries()) {
+		const response = typeof writer === "string" ? writer : writer[i];
+		const ctx = { model: { id: "fixture" }, modelRegistry: { complete: async () => ({ stopReason: "stop", content: [{ type: "text", text: response }] }) } };
 		const entries: any[] = [];
 		if (view) entries.push({ sourceEntry: branch.at(-1), messages: [{ role: "compactionSummary", summary: view }] });
 		for (const { id, role, text } of batch) {
@@ -105,6 +107,7 @@ export async function zipSearch(batches: Event[][], queries: string[]) {
 			ctxTokens: total, ctxAfterFolds: total, userTurns: blocks.at(-1)!.userTurn }, ctx);
 		assert.equal(cut.narrativeMode, "fresh");
 		view = cut.text;
+		if (Array.isArray(writer)) assert.ok(view.includes(response), "scripted writer payload truncated");
 		branch.push({ type: "compaction", id: `s${i}`, summary: view });
 	}
 	const searches: string[] = [];
@@ -117,12 +120,12 @@ export async function zipSearch(batches: Event[][], queries: string[]) {
 	return { view, searches, branch };
 }
 
-function bcSearch(batches: Event[][], queries: string[], bc: string) {
+export function bcSearch(batches: Event[][], queries: string[], bc: string, writer: string | string[] = narrative) {
 	const home = mkdtempSync(join(tmpdir(), "recovery-bc-"));
 	try {
 		const result = spawnSync("node", [join(import.meta.dir, "recovery-bc.mjs"), resolve(bc)], {
 			cwd: home, env: { PATH: process.env.PATH, HOME: home, TMPDIR: home, BILI_SESSIONS_DIR: join(home, "sessions"), BILI_CONFIG_FILE: join(home, "billion-context.json"), BILI_ADVISORY_CHECK: "0", ACP_AUTO_UPDATE: "0" },
-			input: JSON.stringify({ batches, queries, narrative }), encoding: "utf8", maxBuffer: 16_000_000, timeout: 60_000,
+			input: JSON.stringify({ batches, queries, narrative: writer }), encoding: "utf8", maxBuffer: 16_000_000, timeout: 60_000,
 		});
 		if (result.error || result.status !== 0) throw result.error ?? new Error(result.stderr.slice(-3500));
 		return JSON.parse(result.stdout) as { version: string; view: string; searches: string[]; expanded: string[]; originals: Record<string, string> };
@@ -152,6 +155,10 @@ function read(model: string, { view, searches }: Arm, probes: Probe[], cap = 160
 	return { model, correct: probes.filter((p, i) => answers[i] === p.answer).length, total: probes.length, answers };
 }
 
+export function primaryProbes(scenario: Scenario) {
+	return scenario === "churn" ? churn : scenario === "overflow" ? [...literal, ...missing("eastern hub", "database license", "primary maintainer")] : history;
+}
+
 if (import.meta.main) {
 	const flag = (key: string) => process.argv.find(a => a.startsWith(`--${key}=`))?.slice(key.length + 3);
 	const bcPath = flag("bc") ?? join(import.meta.dir, "arena/node_modules/billion-context");
@@ -159,7 +166,7 @@ if (import.meta.main) {
 	for (const scenario of ["overflow", "changes", "churn"] as const) {
 		if (flag("only") && flag("only") !== scenario) continue;
 		const batches = fixture(scenario);
-		const probes = scenario === "churn" ? churn : scenario === "overflow" ? [...literal, ...missing("eastern hub", "database license", "primary maintainer")] : history;
+		const probes = primaryProbes(scenario);
 		const alternate = scenario === "churn" ? churn.slice(0, teams.length).map((p, i) => ({ ...p, query: teams[i] })) : scenario === "overflow" ? aliases : [];
 		const all = [...probes, ...alternate];
 		const queries = all.map(p => p.query);
