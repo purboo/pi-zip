@@ -143,7 +143,7 @@ describe('branch dialogue', () => {
 			for(const filter of ['', 'bash']) {
 				const failed=await exec({dialogue:'Clary',tool:filter,...extra});
 				expect(failed.isError).toBe(true);
-				expect(failed.content[0].text).toContain('{"dialogue":"name|topic"}');
+				expect(failed.content[0].text).toContain('{"dialogue":"name topic"}');
 				expect(failed.content[0].text).not.toContain('Clary');
 			}
 		}

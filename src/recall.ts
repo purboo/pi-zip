@@ -846,7 +846,7 @@ export function searchNotes(branch: Any[], query: string, opts: { offset?: unkno
 
 export function searchDialogue(branch: Any[], query: string, opts: { offset?: unknown; limit?: unknown; tool?: string } = {}) {
 	const fitted = fitDialogueQuery(query);
-	if (!fitted) throw Error('No complete clue fits. Use dialogue:"name|topic" with short words, not pasted text.');
+	if (!fitted) throw Error('No complete clue fits. Use dialogue:"name topic" with short words, not pasted text.');
 	const { body, stats } = dialogueCandidates(branch, fitted);
 	if (fitted !== query) stats.shortened = true;
 	if (opts.tool) stats.ignoredTool = true;
@@ -873,11 +873,11 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			'For a part, add grep (case-insensitive regular expression; matching lines with line numbers; long lines are window-sliced with exact offsets) or range (e.g. "120-240"). ' +
 			"No handle at hand? grep alone searches every earlier tool output of the session (optionally filtered by tool) with a Hit Map and per-output quotas. " +
 			"Large results come in pages of characters: when a page says more is left, call again with offset. " +
-			'For a prior finding, first try dialogue:"name|topic|synonym" alone in ONE call. For user statements use requests:"region|deploy date|owner". Prefer newer evidence; do not recheck sufficient results.',
+			'For a prior finding, first try one short dialogue query alone, e.g. {"dialogue":"Juniper deadline"}. For user statements use requests:"region|deploy date|owner". Prefer newer evidence; do not recheck sufficient results.',
 		parameters: {
 			type: "object",
 			properties: {
-				dialogue: { type: "string", description: 'Past Q&A on this branch, even before compaction. Use ONLY {"dialogue":"name|topic|synonym"} for one topic. Short clues, distinctive name first, 256 characters total. No tool filter or other search fields. Candidates only.' },
+				dialogue: { type: "string", description: "Past Q&A on this branch, even before compaction. Write one short phrase (2-5 words, distinctive name first), then stop. No lists, pasted text, tool filter or other search fields. Candidates only." },
 				notes: { type: "string", description: "Find earlier assistant replies on this branch, even before compaction. Literal phrase, ignore case. Batch with | (newest two per phrase). Historical claims only. Use alone or with offset/limit." },
 				requests: { type: "string", description: "Search this branch's earlier user statements, even before compaction. Literal words ANDed, ignore case. A partial or spelling lead is not a match. Batch up to 8 queries with | (latest two each). Use alone or with offset/limit." },
 				handle: { type: "string", description: "A handle from a folded block's marker line or a summary" },
@@ -890,8 +890,11 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			},
 			required: [],
 		} as Any,
-		renderCall(args: Any, theme: Any) {
-			return lines((w) => recallCallLine(args ?? {}, w, theme, measure, (h) => hooks.labelOf?.(h)));
+		renderCall(args: Any, theme: Any, context: Any) {
+			const phase = context?.isPartial === true && typeof args?.dialogue === "string" && args.dialogue
+				? context.executionStarted ? "searching" : context.argsComplete === false ? "composing" : "queued"
+				: undefined;
+			return lines((w) => recallCallLine(args ?? {}, w, theme, measure, (h) => hooks.labelOf?.(h), phase));
 		},
 		renderResult(result: Any, options: Any, theme: Any) {
 			const text = textOf(result?.content);
@@ -916,7 +919,7 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 					// discard an actual second search, a handle, or a range to guess intent.
 					const outputSearch = handles.length || grep?.trim() || range?.trim();
 					if (dialogue && (outputSearch || requests || notes)) {
-						throw new Error('Conflicting searches. For Q&A retry with ONLY {"dialogue":"name|topic"}. Send other searches in separate calls without dialogue.');
+						throw new Error('Conflicting searches. For Q&A retry with ONLY {"dialogue":"name topic"}. Send other searches in separate calls without dialogue.');
 					}
 					if (!dialogue && (outputSearch || tool || (requests && notes))) throw new Error(`Pass ${notes ? "notes" : "requests"} alone or with offset/limit.`);
 					const branch = ctx.sessionManager.getBranch();

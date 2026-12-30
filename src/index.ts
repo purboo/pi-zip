@@ -1,10 +1,11 @@
 // pi-zip: keeps long Pi sessions cheap without losing anything. Wiring only; the logic lives in the sibling modules.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { Any } from "./util.ts";
+import { type Any, attempt } from "./util.ts";
 import { type NoticeData, registerZipCommand, renderNotice } from "./notice.ts";
 import { RECALL_TOOL } from "./placeholder.ts";
 import { registerRecallTool } from "./recall.ts";
 import { historyCue } from "./cue.ts";
+import { DialogueWatch } from "./dialogue-watch.ts";
 import { parseRecallPath } from "./recallfile.ts";
 import { NOTICE_CUSTOM, Zip } from "./run.ts";
 import { markFirstLine, measure, recallCallLine, renderCard, renderState, setMeasure } from "./ui.ts";
@@ -146,8 +147,25 @@ export default function piZip(pi: ExtensionAPI) {
 	});
 	// the run begins at agent_start, which always fires; before_agent_start says whose run it is (Pi 1.1.0 fires it for prompts only, 1.2.0
 	// also for a run an extension's message starts with sendMessage and triggerTurn, as messageType "custom")
-	pi.on("agent_start", (_e, ctx) => zip.agentStart(ctx));
-	pi.on("agent_end", () => zip.agentEnd());
+	const watch = new DialogueWatch();
+	pi.on("agent_start", (_e, ctx) => {
+		watch.reset();
+		return zip.agentStart(ctx);
+	});
+	pi.on("message_start", (e) => {
+		if (e.message.role === "assistant") watch.newMessage();
+	});
+	pi.on("message_update", (e, ctx) => {
+		if (e.assistantMessageEvent.type === "toolcall_delta" && zip.active()) watch.update(e, ctx);
+	});
+	pi.on("agent_end", (e, ctx) => {
+		zip.agentEnd();
+		const last = e?.messages?.at(-1);
+		const stop = watch.finish(last?.role === "assistant" && last.stopReason === "aborted");
+		if (!stop) return;
+		attempt(() => pi.appendEntry("pi-zip/dialogue-stop", stop), undefined);
+		if (stop.aborted) attempt(() => ctx.ui.notify("pi-zip: stopped this turn because the model kept repeating a dialogue query. That search did not run. Send a new prompt to continue.", "warning"), undefined);
+	});
 	pi.on("before_agent_start", async (e, ctx) => {
 		checkRecall(ctx);
 		zip.refreshFolded(ctx);

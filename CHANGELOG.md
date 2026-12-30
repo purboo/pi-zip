@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.2
+
+- **Stop runaway dialogue generation in interactive Pi.** If the model is still composing a single `zip_recall` and keeps repeating an oversized `dialogue` argument, pi-zip can stop the turn before the search runs. It warns you to continue with a new prompt. No automatic retries, no change to non-interactive runs or mixed tool batches.
+- Ask for one short phrase instead of a list. The tool row distinguishes composing, queued and searching, and avoids rendering a growing query on each update. Existing multi-clue searches still work.
+
 ## 0.12.1
 
 - **Bridge: recover from common call mistakes.** An extra `tool` filter no longer rejects a `dialogue` lookup. The result explains that the filter was ignored: only Q&A pairs were searched. A real second search still requires a separate call.
