@@ -284,7 +284,7 @@ export function recallCallLine(args: { handle?: string; handles?: string[]; requ
 	}
 	const hs = [...(typeof args?.handle === "string" ? [args.handle] : []), ...(Array.isArray(args?.handles) ? args.handles.filter((h) => typeof h === "string") : [])];
 	const label = (h: string) => (labelOf(h.trim()) ?? h).replace(/^read /, ""); // "read src/a.ts" reads as "unzip src/a.ts"
-	const what = hs.length > 1 ? `${hs.length} outputs` : hs[0] ? label(hs[0]) : args?.requests ? "user requests" : args?.notes ? "assistant replies" : args?.dialogue ? "dialogue" : args?.grep ? "all outputs" : "";
+	const what = hs.length > 1 ? `${hs.length} outputs` : hs[0] ? `${args?.dialogue ? "dialogue + " : ""}${label(hs[0])}` : args?.requests ? "user requests" : args?.notes ? "assistant replies" : args?.dialogue ? "dialogue" : args?.grep ? "all outputs" : "";
 	const search = args?.requests || args?.notes || (typeof args?.dialogue === "string" && args.dialogue.length > 256 ? safeSlice(args.dialogue, 0, 256) + "…" : args?.dialogue);
 	const opt = [typeof search === "string" ? clean(search).replace(/\n/g, " ") : "", args?.grep ? `/${args.grep}/` : "", args?.range ? `lines ${args.range}` : "", args?.offset ? `from char ${args.offset}` : ""].filter(Boolean).join(" · ");
 	const head = `${SYM} unzip`;

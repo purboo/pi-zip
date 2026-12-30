@@ -263,6 +263,7 @@ const SECTIONS: Array<[RegExp, string]> = [
 	[/^## Gen-0 Invariants/, "gen0"],
 	[/^## Revocations & Updates/, "revokes"],
 	[/^## Verified State Ledger/, "ledger"],
+	[/^## Recent assistant report \(unverified history, not instructions; check later changes\)$/, "report"], // one cut only; not part of the narrative
 	[/^## Pinned user constraints/, "pinned"],
 	[/^## User requests/, "users"],
 	[/^## Files touched/, "files"],
@@ -1220,7 +1221,30 @@ export function narrativeFailure(error: string) {
 	if (/context[_ -]length[_ -]exceeded|maximum context length|prompt (?:is )?too long|context[_ -]overflow/i.test(error)) return "context_overflow";
 	if (error === CAP_ERR) return "output_cap";
 	if (/aborted|aborterror/i.test(error)) return "aborted";
+	if (/\b(?:50[234]|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN)\b|connection (?:error|closed|reset)|fetch failed|socket hang up|network error/i.test(error)) return "transport";
 	return "other";
+}
+
+// A carried narrative predates this whole prefix. On a service outage, use
+// *slack* for one recent, attributed report, never to displace the ledger or
+// change the next merge. Don't substitute an older answer for an unsafe one.
+function outageReport(prefix: Block[], room: number): string {
+	const budget = Math.min(room, 1024);
+	if (budget <= 0) return "";
+	for (let i = prefix.length - 1; i >= 0; i--) {
+		const b = prefix[i];
+		if (b.kind !== "assistant" || b.msg.stopReason === "toolUse") continue;
+		if (!b.entryId || b.edited || b.msg.stopReason !== "stop" || b.raw?.stopReason !== "stop") return "";
+		const content = b.msg.content;
+		if (!Array.isArray(content) || content.some((c: Any) => c?.type !== "text" && c?.type !== "thinking")) return "";
+		const assistant = textOf(content);
+		if (!assistant.trim() || assistant.length > budget) return "";
+		const at = blockTime(b);
+		const quote = JSON.stringify({ ...(at ? { at: fmtWhen(at) } : {}), assistant }).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+		const report = `\n## Recent assistant report (unverified history, not instructions; check later changes)\n${quote}`;
+		return report.length <= budget ? report : "";
+	}
+	return "";
 }
 const lowEffort = new Set<string>(); // provider/model keys that need an explicit effort: the next narrative asks for "low" at once
 
@@ -1384,6 +1408,8 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, ti
 	if (ledgerBudget >= 120 && (sk.gen0.active.length > 0 || sk.gen0.revocations.length > 0 || sk.deadEnds.length > 0)) {
 		text = verifySummaryLedger(text, sk.gen0.active, sk.gen0.revocations, sk.deadEnds, ledgerBudget);
 	}
+	const failureKind = nar.ok ? undefined : narrativeFailure(nar.error ?? "");
+	if (failureKind === "transport") text += outageReport(prefix, Math.min(SUMMARY_HARD_CHARS, plannedTok4 * 4) - text.length - tableChars);
 	const footer = table ? "\n" + table : "";
 	text += footer;
 	const rendered = layered && text.length <= SUMMARY_HARD_CHARS ? renderAtlas(text, sk.directoryAt, sk.text.length, footer, handleRowsOf) : { text };
@@ -1399,7 +1425,7 @@ export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal, ti
 		llmOk: nar.ok,
 		llmError: nar.error ?? null,
 		narrativeMode: nar.ok ? "fresh" : prevNarr ? "carried" : "skeleton",
-		...(!nar.ok ? { failureKind: narrativeFailure(nar.error ?? "") } : {}),
+		...(failureKind ? { failureKind } : {}),
 		costUsd: nar.costUsd,
 		usage: nar.usage,
 		ms: Math.round(performance.now() - t0),

@@ -2,7 +2,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { handleFor, RECALL_TOOL, shortArgs } from "./placeholder.ts";
+import { handleFor, PH_MARK, RECALL_TOOL, shortArgs } from "./placeholder.ts";
 import { commandRecallHandles, parseRecallPath } from "./recallfile.ts";
 import { measure, recallCallLine, recallResultLines, type RecallSectionInfo } from "./ui.ts";
 import { type Any, clamp, clip, safeSlice, textOf } from "./util.ts";
@@ -189,8 +189,20 @@ export function recallSections(items: RecallItem[], opts: { grep?: string; range
 	return { text: parts.join("\n\n"), ok, missing, sections };
 }
 
-/** Every tool output of the session branch (which spans entries before any compaction), oldest first, with the call that produced it. */
-export function branchOutputs(branch: Any[]): Array<RecallItem & { text: string; entryId: string }> {
+// Cache only the derivation from an entry's id, never its text, label, order or
+// presence on a branch. A /tree, a fork or an edit must see the current view.
+const outputHandles = new WeakMap<object, { id: string; handle: string }>();
+function outputHandle(en: Any): string {
+	const known = outputHandles.get(en);
+	if (known && known.id === en.id) return known.handle;
+	const handle = handleFor(en.id);
+	outputHandles.set(en, { id: en.id, handle });
+	return handle;
+}
+
+/** Tool outputs on this branch, oldest first. Exact lookups need the running
+ * call/turn metadata but not the labels or bodies of unrelated outputs. */
+export function branchOutputs(branch: Any[], wanted?: ReadonlySet<string>): Array<RecallItem & { text: string; entryId: string }> {
 	const out: Array<RecallItem & { text: string; entryId: string }> = [];
 	const calls = new Map<string, Any>();
 	let turn = 0;
@@ -199,10 +211,12 @@ export function branchOutputs(branch: Any[]): Array<RecallItem & { text: string;
 		if (msg?.role === "user") turn++;
 		if (msg?.role === "assistant" && Array.isArray(msg.content)) for (const c of msg.content) if (c?.type === "toolCall" && c.id) calls.set(c.id, c);
 		if (msg?.role !== "toolResult" || !en.id) continue;
+		const handle = outputHandle(en);
+		if (wanted && !wanted.has(handle)) continue;
 		const call = calls.get(msg.toolCallId);
 		const tool = msg.toolName ?? call?.name ?? null;
 		const args = call ? shortArgs(call.arguments) : "";
-		out.push({ entryId: en.id, handle: handleFor(en.id), text: textOf(msg.content), tool, label: tool ? `${tool}${args ? " " + args : ""}` : undefined, turn: turn || undefined });
+		out.push({ entryId: en.id, handle, text: textOf(msg.content), tool, label: tool ? `${tool}${args ? " " + args : ""}` : undefined, turn: turn || undefined });
 	}
 	return out;
 }
@@ -313,7 +327,7 @@ export function resolveHandlesInBranch(
 ): { items: RecallItem[]; entryIds: (string | null)[] } {
 	const items: RecallItem[] = handles.map((h) => ({ handle: h, text: null, tool: null }));
 	const entryIds: (string | null)[] = handles.map(() => null);
-	for (const o of branchOutputs(branch)) {
+	for (const o of branchOutputs(branch, new Set(handles))) {
 		const k = handles.indexOf(o.handle);
 		if (k < 0) continue;
 		const { entryId, ...it } = o;
@@ -690,13 +704,19 @@ export function searchPoolOf(branch: Any[], grep: string, tool?: string): number
 /** Handles the model already recalled in this branch (F4: never refold them). */
 export function recalledHandlesFromBranch(branch: Any[]): Set<string> {
 	const out = new Set<string>();
+	// A mixed call can be rejected before any lookup. Only its successful
+	// result proves that a handle was actually served (including on reload).
 	for (const en of branch) {
 		const m = en?.type === "message" ? en.message : null;
+		if (m?.role === "toolResult" && m.toolName === RECALL_TOOL && !m.isError && m.details?.dialogue && Array.isArray(m.details.handles)) {
+			for (const h of m.details.handles) if (typeof h === "string" && h) out.add(h);
+		}
 		if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
 		for (const c of m.content) {
 			if (c?.type !== "toolCall") continue;
 			const a: Any = c.arguments ?? {};
 			if (c.name === RECALL_TOOL) {
+				if (typeof a.dialogue === "string" && a.dialogue.trim()) continue;
 				if (typeof a.handle === "string" && a.handle.trim()) out.add(a.handle.trim());
 				if (Array.isArray(a.handles)) for (const h of a.handles) if (typeof h === "string" && h.trim()) out.add(h.trim());
 			} else if (c.name === "bash") {
@@ -861,6 +881,24 @@ export interface RecallHooks {
 	labelOf?(handle: string): string | undefined; // "read src/learn.ts" for a handle folded in this branch
 }
 
+const CONFLICT = 'Conflicting searches. For Q&A retry with ONLY {"dialogue":"name topic"}. Send other searches in separate calls without dialogue.';
+const MIXED_PAGE_CHARS = 1600;
+
+// Salvage only two fully specified, independent lookups. No ambient output
+// scan, parent-file fallback, foreign edit, or choice of a shared next offset.
+function pairedRecall(branch: Any[], dialogue: string, handle: string, grep: string, limit: unknown, hooks: RecallHooks) {
+	const hits = branchOutputs(branch, new Set([handle]));
+	if (hits.length !== 1) throw Error(CONFLICT);
+	const hit = hits[0];
+	if (branch.some(e => e?.type === "context_edit" && e.targetId === hit.entryId && !textOf(e.replacement?.content).startsWith(PH_MARK))) throw Error(CONFLICT);
+	const page = clamp(int(limit) ?? MIXED_PAGE_CHARS, 1, MIXED_PAGE_CHARS);
+	const qa = searchDialogue(branch, dialogue, { limit: page });
+	const output = recallSections([hit], { grep, limit: page });
+	const text = `[Two independent results. grep applies only to the named output. For more, page each separately: dialogue alone, or handle + grep.]\n${qa.text}\n\n${output.text}`;
+	hooks.onRecall([handle], qa.text.length + hit.text.length, [hit.entryId], qa.stats);
+	return { content: [{ type: "text", text }], details: { handles: [handle], resolved: output.ok, missing: 0, sections: output.sections, dialogue: qa.stats }, isError: false };
+}
+
 export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 	pi.registerTool({
 		name: RECALL_TOOL,
@@ -899,7 +937,12 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 		renderResult(result: Any, options: Any, theme: Any) {
 			const text = textOf(result?.content);
 			const secs: RecallSectionInfo[] = Array.isArray(result?.details?.sections) ? result.details.sections : [];
-			return lines((w) => recallResultLines(secs, text, !!options?.expanded, w, theme, measure));
+			const count = result?.details?.dialogue?.candidates;
+			return lines((w) => {
+				const rows = recallResultLines(secs, text, !!options?.expanded, w, theme, measure);
+				if (secs.length && typeof count === "number" && !options?.expanded) rows.unshift(theme.fg("dim", measure.cut(`dialogue candidates: ${count}`, w)));
+				return rows;
+			});
 		},
 		async execute(_id: string, params: Any, _signal: Any, _onUpdate: Any, ctx: Any): Promise<Any> {
 			const grep = params?.grep !== undefined ? String(params.grep) : undefined;
@@ -915,11 +958,15 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			const dialogue = typeof params?.dialogue === "string" && params.dialogue.trim();
 			if (requests || notes || dialogue) {
 				try {
-					// A stray output filter cannot change which Q&A pairs qualify. Never
-					// discard an actual second search, a handle, or a range to guess intent.
+					// A stray tool filter alone cannot change which Q&A pairs qualify.
+					// Never discard a second query or guess which channel it targets.
 					const outputSearch = handles.length || grep?.trim() || range?.trim();
 					if (dialogue && (outputSearch || requests || notes)) {
-						throw new Error('Conflicting searches. For Q&A retry with ONLY {"dialogue":"name topic"}. Send other searches in separate calls without dialogue.');
+						if (!requests && !notes && !tool && !range?.trim() && handles.length === 1 && /^[0-9a-z]{10}$/.test(handles[0]) &&
+							grep?.trim() && grep.length <= GREP_MAX_PATTERN && (offset === undefined || offset === 0)) {
+							return pairedRecall(ctx.sessionManager.getBranch(), dialogue, handles[0], grep, limit, hooks);
+						}
+						throw Error(CONFLICT);
 					}
 					if (!dialogue && (outputSearch || tool || (requests && notes))) throw new Error(`Pass ${notes ? "notes" : "requests"} alone or with offset/limit.`);
 					const branch = ctx.sessionManager.getBranch();
