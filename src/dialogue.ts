@@ -4,17 +4,18 @@ import { type Any, safeSlice, textOf } from './util.ts';
 
 const MAX_PAIRS = 4096;
 const MAX_CHARS = 1_500_000;
+const MAX_QUERY = 256, MAX_KEYS = 8, MAX_TERMS = 48;
 const HAN = /\p{Script=Han}/u;
 const TOKEN = /\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}_])+/gu;
 
 // Offsets are in the original UTF-16 string, even for characters that grow on lowercasing.
-function tokens(text: string, visit: (term: string, at: number) => void) {
+function tokens(text: string, visit: (term: string, at: number, end: number) => void) {
 	for (const match of text.matchAll(TOKEN)) {
 		const word = match[0];
-		if (!HAN.test(word)) { visit(word.toLowerCase(), match.index); continue; }
+		if (!HAN.test(word)) { visit(word.toLowerCase(), match.index, match.index + word.length); continue; }
 		let prev = '', at = match.index;
 		for (const ch of word) {
-			if (prev) visit(prev + ch, at - prev.length);
+			if (prev) visit(prev + ch, at - prev.length, at + ch.length);
 			prev = ch;
 			at += ch.length;
 		}
@@ -23,7 +24,27 @@ function tokens(text: string, visit: (term: string, at: number) => void) {
 
 type Field = { text: string; length: number; counts: number[]; positions: number[] };
 type Pair = { turn: number; question: Field; reply: Field; literal: boolean; score: number };
-export type DialogueStats = { scanned: number; limited: boolean; candidates: number; keys: number };
+export type DialogueStats = { scanned: number; limited: boolean; candidates: number; keys: number; shortened?: true; ignoredTool?: true };
+
+// Tool input can include a pasted paragraph. Look one code point past the cap
+// so a clipped identifier or number never becomes a different search term.
+// Keep the ranker strict: a prefix with no usable term must not run a search.
+export function fitDialogueQuery(query: string): string {
+	const head = safeSlice(query, 0, MAX_QUERY + 2).split('|', MAX_KEYS).join('|');
+	const seen = new Set<string>();
+	let end = 0, full = false;
+	tokens(head, (term, _, until) => {
+		if (full) return;
+		if (until > MAX_QUERY || (seen.size === MAX_TERMS && !seen.has(term))) {
+			full = true;
+			return;
+		}
+		seen.add(term);
+		end = until;
+	});
+	if (!full && head.length <= MAX_QUERY) return head;
+	return head.slice(0, end);
+}
 
 // Only a completed exchange on this branch. Never stitch an answer across a second
 // user, a compaction, another answer, an edit of either speaker or a failed run.
@@ -67,15 +88,16 @@ function exchanges(branch: Any[], add: (q: string, a: string, turn: number) => v
 // speaker's own length norm; per term take the stronger signal, discounting the
 // assistant by 75%. An answer repeating a prompt is not independent support.
 export function dialogueCandidates(branch: Any[], query: string) {
+	if (query.length > MAX_QUERY) throw Error('Use a shorter dialogue topic (up to 256 characters).');
 	const keys = query.split('|').map(k => k.trim());
-	if (query.length > 256 || keys.length > 8 || keys.some(k => !/[\p{L}\p{N}]/u.test(k))) throw Error('Use 1-8 short keys separated by | (up to 256 characters) for one dialogue topic.');
+	if (keys.length > MAX_KEYS || keys.some(k => !/[\p{L}\p{N}]/u.test(k))) throw Error('Use 1-8 short keys separated by | (up to 256 characters) for one dialogue topic.');
 	// A key with just one Han character needs literal notes, not a fuzzy single-character search.
 	const slots = new Map<string, number>();
 	const add = (term: string) => { if (!slots.has(term)) slots.set(term, slots.size); };
 	tokens(keys[0], add);
 	const primarySize = slots.size;
 	for (const key of keys.slice(1)) tokens(key, add);
-	if (!slots.size || slots.size > 48) throw Error('Use 1-48 words or Han bigrams for dialogue.');
+	if (!slots.size || slots.size > MAX_TERMS) throw Error('Use 1-48 words or Han bigrams for dialogue.');
 	const primary = keys[0].toLowerCase();
 	const df = Array<number>(slots.size).fill(0);
 	const pairs: Pair[] = [];

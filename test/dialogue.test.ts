@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { dialogueCandidates } from '../src/dialogue.ts';
+import { dialogueCandidates, fitDialogueQuery } from '../src/dialogue.ts';
 import { registerRecallTool, searchDialogue, searchNotes, searchRequests } from '../src/recall.ts';
 import { recallCallLine } from '../src/ui.ts';
 
@@ -79,13 +79,73 @@ describe('branch dialogue', () => {
 		expect(capped.text).toContain('search limited');
 		expect(capped.text).toContain('recent');
 	});
+	test('fits oversized clues without turning a clipped word or number into a new match', () => {
+		const branch = [...pair('1','Clary capacity?', '524 credits'), ...pair('2','12345 extra', 'not relevant'), now];
+		const prefix = 'Clary' + ' '.repeat(246);
+		const exact = prefix + '12345';
+		expect(exact.length).toBe(256);
+		expect(fitDialogueQuery(exact)).toBe(exact);
+		expect(fitDialogueQuery(exact + '6')).toBe('Clary');
+		expect(fitDialogueQuery(exact + '\u{10400}')).toBe('Clary');
+		expect(fitDialogueQuery(exact + ' ' + 'z'.repeat(11_121))).toBe(exact);
+		const r = searchDialogue(branch, exact + '6' + '|extra'.repeat(20_000));
+		expect(r.stats).toEqual({scanned:2, limited:false, candidates:1, keys:1, shortened:true});
+		expect(r.text).toContain('query shortened');
+		expect(r.text).toContain('524 credits');
+		expect(r.text).not.toContain('not relevant');
+		expect(() => searchDialogue(branch, 'x'.repeat(11_121))).toThrow(/complete clue/);
+		for (const malformed of ['***', 'abc||def', 'x| ', '\u767d']) expect(() => searchDialogue(branch, malformed)).toThrow();
+	});
+	test('key, unique term and Han bigram limits preserve whole clues and early repetitions', () => {
+		const eight = 'fir|b|c|d|e|f|g|h';
+		expect(fitDialogueQuery(eight+'|ninth')).toBe(eight);
+		expect(searchDialogue([...pair('1','ninth','answer'),now],eight+'|ninth').stats).toEqual({scanned:1,limited:false,keys:8,candidates:0,shortened:true});
+		const words = Array.from({length:48}, (_,i)=>`w${i}`).join(' ') + ' W0';
+		expect(fitDialogueQuery(words)).toBe(words);
+		expect(fitDialogueQuery(words+' w48')).toBe(words);
+		expect(fitDialogueQuery(words+'|w48')).toBe(words);
+		const han = Array.from({length:49}, (_,i)=>String.fromCodePoint(0x20000+i)).join('');
+		expect(fitDialogueQuery(han+'\u767d')).toBe(han);
+		expect(searchDialogue([...pair('1',han,'answer'),now], han+'\u767d').matched).toBe(1);
+		expect(fitDialogueQuery('\u0130 '+words)).toBe('\u0130 '+words.split(' ').slice(0,47).join(' '));
+	});
+	test('redundant tool filters do not retrieve tool traffic; corrections stay visible across pages and retries', async () => {
+		const branch=[...pair('1','Clary charge?','524 credits'), {type:'message',id:'secret',message:{role:'toolResult',toolName:'bash',content:'Clary secret output'}},now];
+		let tool:any; const calls: unknown[][]=[];
+		registerRecallTool({registerTool:(t:any)=>tool=t} as any,{onRecall:(...args)=>calls.push(args)});
+		const exec=(args:Record<string,unknown>)=>tool.execute('id',args,undefined,undefined,{sessionManager:{getBranch:()=>branch}});
+		const base={dialogue:'Clary|charge', limit:14};
+		const original=await exec(base);
+		for(const filter of ['bash', 'read', 'read', 'read', 'read', 'read', 'my-private-tool']) {
+			const out=await exec({...base,tool:filter,grep:' ',range:'',handles:[],notes:'',requests:''});
+			expect(out.isError).toBe(false);
+			expect(out.content[0].text).toContain('tool filter ignored');
+			expect(out.content[0].text.split('\n').slice(1)).toEqual(original.content[0].text.split('\n').slice(1));
+			expect(out.details).toEqual({handles:[],resolved:1,missing:0,sections:[],dialogue:{scanned:1,limited:false,keys:2,candidates:1,ignoredTool:true}});
+		}
+		const out=await exec({dialogue:'Clary|charge '+ 'pasted '.repeat(1500),tool:'my-private-tool',offset:14});
+		expect(out.isError).toBe(false);
+		expect(out.content[0].text).toContain('524 credits');
+		expect(out.content[0].text).toContain('query shortened');
+		expect(out.content[0].text).toContain('tool filter ignored');
+		expect(out.content[0].text).not.toMatch(/secret output|my-private-tool|pasted/);
+		expect(calls.at(-1)).toEqual([[],out.content[0].text.length,[],{scanned:1,limited:false,keys:2,candidates:1,ignoredTool:true,shortened:true}]);
+		expect(JSON.stringify(calls)).not.toMatch(/Clary|secret|pasted|private/);
+		expect((await exec({dialogue:'absent',tool:'bash'})).details.resolved).toBe(0);
+		expect((await exec({...base,tool:' '})).content).toEqual(original.content);
+	});
 	test('tool dispatch: one mode at a time, page the same evidence, no handle credit or raw text in stats', async()=>{
 		const branch=[...pair('1','Clary charge?','524 credits'),now];
 		let tool:any; const calls: unknown[][]=[];
 		registerRecallTool({registerTool:(t:any)=>tool=t} as any,{onRecall:(...args)=>calls.push(args)});
 		const exec=(args:Record<string,unknown>)=>tool.execute('id',args,undefined,undefined,{sessionManager:{getBranch:()=>branch}});
-		for(const extra of [{notes:'x'},{requests:'x'},{grep:'x'},{tool:'read'},{handle:'x'},{handles:['x']},{range:'1'}]) {
-			expect((await exec({dialogue:'Clary',...extra})).isError).toBe(true);
+		for(const extra of [{notes:'x'},{requests:'x'},{grep:'x'},{handle:'x'},{handles:['x']},{range:'1'},{handle:'h',grep:'x',range:'1',requests:'y',notes:'z'}]) {
+			for(const filter of ['', 'bash']) {
+				const failed=await exec({dialogue:'Clary',tool:filter,...extra});
+				expect(failed.isError).toBe(true);
+				expect(failed.content[0].text).toContain('{"dialogue":"name|topic"}');
+				expect(failed.content[0].text).not.toContain('Clary');
+			}
 		}
 		expect(calls.length).toBe(0);
 		const out=await exec({dialogue:'Clary|charge',notes:'',requests:'',grep:'',handles:[],limit:14});

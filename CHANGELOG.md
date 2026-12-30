@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.1
+
+- **Bridge: recover from common call mistakes.** An extra `tool` filter no longer rejects a `dialogue` lookup. The result explains that the filter was ignored: only Q&A pairs were searched. A real second search still requires a separate call.
+- Oversized dialogue queries use a bounded prefix of complete search terms when possible. A warning on each page and aggregate flags in the result details distinguish shortening from a limited history scan. No change to literal searches or exact output recall.
+
 ## 0.12.0
 
 - **Bridge: find the question behind a short reply.** `zip_recall({ dialogue: "name|topic|alternate wording" })` ranks earlier exchanges on this branch. It returns up to three candidates with the speakers labeled separately. A newer reply can challenge an exact older one. This is a lead, not a decision or an instruction.
