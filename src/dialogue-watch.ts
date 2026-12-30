@@ -1,8 +1,9 @@
 // Pi can stop the whole response, not one argument. Act only on a live,
 // solitary, still-growing interactive recall. Never change the provider's
 // partial message, run a partial call or synthesize a user turn to retry it.
-import type { ExtensionContext, MessageUpdateEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent } from "@earendil-works/pi-coding-agent";
 import { RECALL_TOOL } from "./placeholder.ts";
+import { attempt } from "./util.ts";
 
 const WINDOW = 1024, GRAM = 32, STEP = 128;
 const MAX_DISTINCT = Math.floor((WINDOW - GRAM + 1) * 0.15);
@@ -60,6 +61,9 @@ export class DialogueWatch {
 		if (!signal || signal.aborted || ctx.isIdle?.() !== false || ctx.hasPendingMessages?.() !== false || typeof ctx.abort !== "function") return;
 		this.requested = q.length;
 		ctx.abort();
+		// Pi aborts the active signal synchronously. A host ignoring the
+		// request followed by the user's own Esc must not authorize a restart.
+		if (signal.aborted) return call.id;
 	}
 
 	// Record the request separately from whether the host honored it. This
@@ -68,5 +72,95 @@ export class DialogueWatch {
 		const units = this.requested;
 		this.reset();
 		return units ? { units, aborted } : undefined;
+	}
+}
+
+const STOP = "pi-zip/dialogue-stop", RESUME = "pi-zip/dialogue-resume";
+const guidance = "[pi-zip: a repeated dialogue query was stopped before execution. Continue only the existing authorized task from the last completed step. Do not repeat completed operations. If still needed, try zip_recall once with only dialogue set to one short phrase (2-5 words, no list). If evidence is missing, say so; do not guess.]";
+
+type Ticket = { session: string; base: string; call: string; stop?: string };
+
+// One continuation per user request, not per agent_start: sendMessage starts
+// another run itself. The branch is evidence of *spent* attempts only. A
+// persisted stop, reload, fork or ordinary Esc can never arm a continuation.
+function eligible(ctx: ExtensionContext, ticket: Ticket): boolean {
+	const sm = ctx.sessionManager;
+	if (!ticket.stop || sm.getSessionId() !== ticket.session || sm.getLeafId() !== ticket.stop) return false;
+	const branch = sm.getBranch();
+	let i = branch.length - 1;
+	const stop = branch[i--];
+	if (stop?.type !== "custom" || stop.customType !== STOP || stop.id !== ticket.stop) return false;
+	// Allow bookkeeping (e.g. the version entry), not a different response,
+	// an executed call or another turn between detection and the stop.
+	// A failed first request may still persist the folds it already sent.
+	while (branch[i]?.type === "custom" || branch[i]?.type === "context_edit" || branch[i]?.type === "compaction") i--;
+	const entry = branch[i--];
+	if (entry?.type !== "message" || entry.message.role !== "assistant" || entry.message.stopReason !== "aborted") return false;
+	const calls = entry.message.content.filter(c => c.type === "toolCall");
+	if (calls.length !== 1 || calls[0].name !== RECALL_TOOL || calls[0].id !== ticket.call) return false;
+	while (branch[i]?.id !== ticket.base && branch[i]?.type === "custom") i--;
+	if (branch[i]?.id !== ticket.base) return false;
+	for (; i >= 0; i--) {
+		const e = branch[i];
+		if (e.type === "custom_message" && e.customType === RESUME) return false;
+		if (e.type === "message" && e.message.role === "user") return true;
+	}
+	return false;
+}
+
+export class DialogueRecovery {
+	private ticket?: Ticket;
+	private unlisten?: () => void;
+
+	cancel() {
+		this.ticket = undefined;
+		const off = this.unlisten;
+		this.unlisten = undefined;
+		if (off) attempt(off, undefined);
+	}
+
+	// Only called on the synchronous signal transition caused by our watch.
+	arm(ctx: ExtensionContext, call: string) {
+		this.cancel();
+		const sm = ctx.sessionManager, base = sm.getLeafId(), session = sm.getSessionId();
+		if (!base || !session) return;
+		// A second Esc (or any typing) while waiting for abort acknowledgement
+		// takes priority. Observe only this interval; never consume the key.
+		this.unlisten = ctx.ui.onTerminalInput(() => { this.ticket = undefined; return undefined; });
+		if (typeof this.unlisten === "function") this.ticket = { session, base, call };
+	}
+
+	end(pi: ExtensionAPI, ctx: ExtensionContext, stop: { units: number; aborted: boolean }) {
+		const ticket = this.ticket;
+		const id = attempt(() => {
+			const sm = ctx.sessionManager, before = sm.getLeafId();
+			pi.appendEntry(STOP, stop);
+			const leaf = sm.getLeafEntry();
+			return leaf?.type === "custom" && leaf.customType === STOP && leaf.parentId === before ? leaf.id : undefined;
+		}, undefined);
+		if (ticket && stop.aborted && id) ticket.stop = id;
+		else {
+			this.cancel();
+			if (stop.aborted) this.warn(ctx);
+		}
+	}
+
+	settled(pi: ExtensionAPI, ctx: ExtensionContext, aborted: boolean, active: boolean) {
+		const ticket = this.ticket, waiting = !!this.unlisten;
+		this.cancel(); // consume before dispatch, even if the host throws or re-enters
+		if (!waiting) return;
+		const sent = attempt(() => {
+			if (!ticket || !aborted || !active || ctx.mode !== "tui" || ctx.isIdle() !== true || ctx.hasPendingMessages() !== false || !eligible(ctx, ticket)) return false;
+			// Pi defers this until settled handlers finish. No timer, fabricated
+			// user message, failed arguments, or replay of earlier instructions.
+			pi.sendMessage({ customType: RESUME, content: guidance, display: false, details: { stop: ticket.stop } }, { triggerTurn: true });
+			return true;
+		}, false);
+		if (sent) attempt(() => ctx.ui.notify("pi-zip: stopped a repeating dialogue query before execution. Resuming once.", "info"), undefined);
+		else this.warn(ctx);
+	}
+
+	private warn(ctx: ExtensionContext) {
+		attempt(() => ctx.ui.notify("pi-zip: stopped a repeating dialogue query before execution. No automatic retry. Send a new prompt to continue.", "warning"), undefined);
 	}
 }

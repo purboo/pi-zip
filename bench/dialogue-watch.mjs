@@ -22,37 +22,76 @@ try {
 	await resourceLoader.reload();
 	const sm = SessionManager.inMemory(dir);
 	({ session } = await createAgentSession({ ...opts, modelRuntime, model: faux.getModel(), resourceLoader, sessionManager: sm, tools: ['zip_recall'] }));
-	const errors = [], events = [], warnings = [];
-	await session.bindExtensions({ mode: 'tui', onError: e => errors.push(e.error), uiContext: { notify: (msg, level) => { if (level === 'warning') warnings.push(msg); }, onTerminalInput: () => () => {} } });
+	const errors = [], events = [], notices = [], listeners = new Set();
+	await session.bindExtensions({ mode: 'tui', onError: e => errors.push(e.error), uiContext: {
+		notify: (msg, level) => notices.push({ msg, level }),
+		onTerminalInput: fn => { listeners.add(fn); return () => listeners.delete(fn); },
+	} });
 	assert.ok(session.getActiveToolNames().includes('zip_recall'));
-	const lengths = [];
+	let interrupt = false, veto = false;
+	const lengths = [], baseline = listeners.size;
 	session.subscribe(e => {
 		if (e.type === 'message_update') {
 			const d = e.assistantMessageEvent;
-			if (d.type === 'toolcall_delta') lengths.push(e.message.content[d.contentIndex].arguments.dialogue?.length ?? 0);
+			if (d.type === 'toolcall_delta') {
+				lengths.push(e.message.content[d.contentIndex].arguments.dialogue?.length ?? 0);
+				if (interrupt) { interrupt = false; void session.abort(); }
+				if (veto && listeners.size > baseline) {
+					veto = false;
+					for (const fn of listeners) fn('\x1b');
+				}
+			}
 		} else if (e.type === 'tool_execution_start') events.push(e.toolName);
 	});
 	const call = dialogue => fauxAssistantMessage([fauxToolCall('zip_recall', { dialogue })], { stopReason: 'toolUse' });
 	const query = 'Cantor ' + 'capacity|'.repeat(1700);
-	faux.setResponses([call(query), fauxAssistantMessage('unexpected continuation')]);
+	const stops = () => sm.getEntries().filter(e => e.customType === 'pi-zip/dialogue-stop');
+	const resumes = () => sm.getEntries().filter(e => e.customType === 'pi-zip/dialogue-resume');
+	const end = () => session.messages.filter(m => m.role === 'assistant').at(-1)?.stopReason;
+	const unexpected = fauxAssistantMessage('unexpected continuation');
+	faux.setResponses([call(query), call('Cantor queue'), fauxAssistantMessage('done')]);
 	await session.prompt('Look up the old result.');
-	const records = sm.getEntries().filter(e => e.customType === 'pi-zip/dialogue-stop');
-	const last = session.messages.filter(m => m.role === 'assistant').at(-1);
-	console.log(JSON.stringify({ pi: VERSION, stop: last?.stopReason, records: records.map(r => r.data), deltas: lengths.length, lastUnits: lengths.at(-1), warnings: warnings.length, events: events.length, errors }));
-	assert.equal(last?.stopReason, 'aborted');
-	assert.equal(records.length, 1);
-	assert.equal(records[0].data.aborted, true);
-	assert.ok(records[0].data.units >= 1152 && records[0].data.units < 1800);
-	assert.equal(warnings.filter(w => w.includes('repeating')).length, 1);
-	assert.deepEqual(events, []);
-	assert.equal(faux.state.callCount, 1);
-	faux.setResponses([call('Cantor queue'), fauxAssistantMessage('done')]);
-	await session.prompt('Continue.');
+	console.log(JSON.stringify({ pi: VERSION, end: end(), stops: stops().map(r => r.data), resumes: resumes().length, events, errors }));
+	assert.equal(end(), 'stop');
+	assert.equal(stops().length, 1);
+	assert.equal(stops()[0].data.aborted, true);
+	assert.ok(stops()[0].data.units >= 1152 && stops()[0].data.units < 1800);
+	assert.ok(lengths.at(-1) < 256);
+	assert.equal(resumes().length, 1);
+	assert.equal(resumes()[0].type, 'custom_message');
+	assert.equal(resumes()[0].details.stop, stops()[0].id);
+	assert.equal(session.messages.filter(m => m.role === 'user').length, 1);
+	assert.equal(notices.filter(n => n.msg.includes('Resuming once')).length, 1);
+	assert.equal(listeners.size, baseline);
 	assert.deepEqual(events, ['zip_recall']);
 	assert.equal(faux.state.callCount, 3);
-	assert.equal(session.messages.at(-1).stopReason, 'stop');
+
+	// A different prompt gets one chance, even if the recovery starts a
+	// new agent run and executes an ordinary tool before looping again.
+	faux.setResponses([call(query), call('Clary'), call(query), unexpected]);
+	await session.prompt('Another lookup.');
+	assert.equal(end(), 'aborted');
+	assert.equal(stops().length, 3);
+	assert.equal(resumes().length, 2);
+	assert.equal(notices.filter(n => n.level === 'warning' && n.msg.includes('No automatic retry')).length, 1);
+	assert.equal(faux.state.callCount, 6);
+
+	// Simulate a manual abort, then Esc while acknowledging a watch abort.
+	for (const during of [false, true]) {
+		interrupt = !during;
+		veto = during;
+		faux.setResponses([call(query), unexpected]);
+		await session.prompt('Interrupted lookup.');
+		assert.equal(end(), 'aborted');
+		assert.equal(veto, false);
+		assert.equal(stops().length, during ? 4 : 3);
+		assert.equal(resumes().length, 2);
+		assert.equal(listeners.size, baseline);
+	}
+	assert.deepEqual(events, ['zip_recall', 'zip_recall']);
+	assert.equal(faux.state.callCount, 8);
 	assert.deepEqual(errors, []);
-	console.log('Aborted a growing query before execution; next ordinary recall and final answer OK.');
+	console.log('PASS: resumed once; capped repeated failures; manual abort and Esc during cancellation stayed stopped.');
 } finally {
 	session?.dispose();
 	rmSync(dir, { recursive: true, force: true });

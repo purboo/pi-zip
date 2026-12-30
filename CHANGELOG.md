@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.3
+
+- **Resume once after a runaway dialogue query.** Interactive Pi can now continue the existing task automatically after pi-zip stops a repeating search. A fixed extension message asks the model to use one short phrase if needed. The original prompt and partial tool arguments are not replayed. This can incur normal model and tool costs.
+- Only a live pi-zip intervention can trigger recovery, at most once per user request. A manual abort, new input during cancellation, a changed branch, queued messages or another loop will not trigger a retry. No new configuration.
+
 ## 0.12.2
 
 - **Stop runaway dialogue generation in interactive Pi.** If the model is still composing a single `zip_recall` and keeps repeating an oversized `dialogue` argument, pi-zip can stop the turn before the search runs. It warns you to continue with a new prompt. No automatic retries, no change to non-interactive runs or mixed tool batches.

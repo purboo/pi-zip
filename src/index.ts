@@ -5,7 +5,7 @@ import { type NoticeData, registerZipCommand, renderNotice } from "./notice.ts";
 import { RECALL_TOOL } from "./placeholder.ts";
 import { registerRecallTool } from "./recall.ts";
 import { historyCue } from "./cue.ts";
-import { DialogueWatch } from "./dialogue-watch.ts";
+import { DialogueRecovery, DialogueWatch } from "./dialogue-watch.ts";
 import { parseRecallPath } from "./recallfile.ts";
 import { NOTICE_CUSTOM, Zip } from "./run.ts";
 import { markFirstLine, measure, recallCallLine, renderCard, renderState, setMeasure } from "./ui.ts";
@@ -127,7 +127,10 @@ export default function piZip(pi: ExtensionAPI) {
 			/* never in the way */
 		}
 	};
+	const watch = new DialogueWatch(), recovery = new DialogueRecovery();
 	pi.on("session_start", (_e, ctx) => {
+		recovery.cancel();
+		watch.reset();
 		const r = zip.sessionStart(ctx);
 		checkRecall(ctx);
 		zip.refreshFolded(ctx);
@@ -138,6 +141,7 @@ export default function piZip(pi: ExtensionAPI) {
 	// a prompt (typed, or an extension's sendUserMessage): Pi is idle here and waits for the handler before it starts the run, so a
 	// summary prepared while the user was away may go in through Pi's compaction; a steer or follow-up belongs to the running run
 	pi.on("input", async (e, ctx) => {
+		recovery.cancel();
 		if (!e.streamingBehavior) {
 			checkRecall(ctx);
 			zip.refreshFolded(ctx); // the branch may have changed (/tree, fork)
@@ -147,8 +151,8 @@ export default function piZip(pi: ExtensionAPI) {
 	});
 	// the run begins at agent_start, which always fires; before_agent_start says whose run it is (Pi 1.1.0 fires it for prompts only, 1.2.0
 	// also for a run an extension's message starts with sendMessage and triggerTurn, as messageType "custom")
-	const watch = new DialogueWatch();
 	pi.on("agent_start", (_e, ctx) => {
+		recovery.cancel();
 		watch.reset();
 		return zip.agentStart(ctx);
 	});
@@ -156,16 +160,17 @@ export default function piZip(pi: ExtensionAPI) {
 		if (e.message.role === "assistant") watch.newMessage();
 	});
 	pi.on("message_update", (e, ctx) => {
-		if (e.assistantMessageEvent.type === "toolcall_delta" && zip.active()) watch.update(e, ctx);
+		if (e.assistantMessageEvent.type !== "toolcall_delta" || !zip.active()) return;
+		const call = watch.update(e, ctx);
+		if (call) attempt(() => recovery.arm(ctx, call), undefined);
 	});
 	pi.on("agent_end", (e, ctx) => {
 		zip.agentEnd();
 		const last = e?.messages?.at(-1);
 		const stop = watch.finish(last?.role === "assistant" && last.stopReason === "aborted");
-		if (!stop) return;
-		attempt(() => pi.appendEntry("pi-zip/dialogue-stop", stop), undefined);
-		if (stop.aborted) attempt(() => ctx.ui.notify("pi-zip: stopped this turn because the model kept repeating a dialogue query. That search did not run. Send a new prompt to continue.", "warning"), undefined);
+		if (stop) recovery.end(pi, ctx, stop);
 	});
+	pi.on("agent_settled", (e, ctx) => recovery.settled(pi, ctx, e.aborted, zip.active()));
 	pi.on("before_agent_start", async (e, ctx) => {
 		checkRecall(ctx);
 		zip.refreshFolded(ctx);
@@ -184,5 +189,9 @@ export default function piZip(pi: ExtensionAPI) {
 	// Pi's idle cache warming: observed only (the return value is undefined, so Pi's own decision stands); an older Pi never fires it
 	pi.on("cache_warming_decision", (e, ctx) => zip.cacheWarmingDecision(e, ctx));
 	pi.on("message_end", (e, ctx) => zip.messageEnd(e.message, ctx));
-	pi.on("session_shutdown", () => zip.shutdown());
+	pi.on("session_shutdown", () => {
+		recovery.cancel();
+		watch.reset();
+		return zip.shutdown();
+	});
 }

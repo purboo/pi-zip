@@ -133,7 +133,7 @@ Recall of tool outputs is exact, paged and also reaches outputs from before a su
 
 `dialogue` finds a short answer by the question that prompted it. For example, if you asked about the Cantor queue and the answer was just "427 jobs", the model can look up both together. It can give two or three clues for one topic in the same tool call. Put the distinctive name first: a long query may be shortened. If the model adds a `tool` filter by mistake, the result says it was ignored; dialogue never searches tool output. Results are up to three **candidates**, newest first, with the two speakers labeled. Check the scope and any later corrections. This bounded, local search needs some shared wording; it does not make another model request or build a database.
 
-**If the model gets stuck writing a search:** in the interactive terminal, `model composing dialogue` means the model is still writing the query, not searching. If a lone dialogue query keeps repeating far beyond its limit, pi-zip can stop the current turn and warn you. Send a new prompt to continue. It never runs an unfinished call or automatically replays your instructions. [Conditions and limitations](https://github.com/purboo/pi-zip/blob/master/docs/details.md#recall).
+**If the model gets stuck writing a search:** in the interactive terminal, `model composing dialogue` means the model is still writing the query, not searching. If a lone dialogue query keeps repeating far beyond its limit, pi-zip can stop the turn and **resume the task once per user request**. It asks the model to use one short phrase if needed, without running the unfinished call or resending your prompt. Manual stops stay stopped. If the model loops again, send a new prompt when ready. [Conditions and limitations](https://github.com/purboo/pi-zip/blob/master/docs/details.md#recall).
 
 `notes` searches for literal phrases in completed assistant replies, not thinking, tools or user messages. Use it for older findings that no longer fit in the summary. The model may have been wrong or you may have changed your mind since then: check your latest instructions before acting on an old answer.
 
@@ -149,7 +149,7 @@ The request guard also repairs a tool result that lost its tool call before the 
 
 **Will it save money?** Mostly on cold returns, where a long session pays for a full cache rewrite anyway. `/zip` shows what this session folded, what its summaries cost and how often the model recalled.
 
-**Does it cost extra?** Planning is local. A summary is one extra model call with no tools; its price is weighed before the call is made, and every call, used or not, is counted in `/zip`.
+**Does it cost extra?** Planning is local. A summary is one extra model call with no tools; its price is weighed before the call is made, and every call, used or not, is counted in `/zip`. Automatic recovery after a repeating dialogue query starts a normal model turn, with the usual model and tool costs.
 
 **Can the model lose information?** Folded outputs keep their key lines and a handle, and the placeholder tells the model not to guess. Summaries quote your first and newest requests word for word and never paraphrase the model's reasoning. A model that ignores the handle and guesses anyway is a failure pi-zip cannot catch, which is why recent turns are protected.
 
