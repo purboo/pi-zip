@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **A separate byte budget for images.** A few inline screenshots can exceed an HTTP request limit even when plenty of tokens remain. On large requests pi-zip can defer individual tool images, keeping the captions, recent images that fit, and all user uploads. The original entries are never changed. `zip_recall({handle, image: 1})` returns one image from the current branch, or a labelled preview when the original is too large to send. No new settings or dependencies.
+- **Mixed outputs.** The text-only lazy lens no longer replaces a result containing an image along with a long caption.
+
 ## 0.12.4
 
 - **Faster exact recall.** Looking up a handle no longer builds the labels and text of every other output. Only the handle derived from an entry's id is memoized, not its body or membership on a branch.

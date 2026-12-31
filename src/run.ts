@@ -13,6 +13,7 @@ import { applyPlanToMessages, buildBlocks, compactionRoom, countUserTurns, extra
 import { applyLazyLens } from "./lens.ts";
 import { handleFor, PH_MARK, RECALL_TOOL } from "./placeholder.ts";
 import { branchOutputs, recalledHandlesFromBranch, resolveHandlesInBranch } from "./recall.ts";
+import { imageView } from "./images.ts";
 import type { DialogueStats } from "./dialogue.ts";
 import { cleanupRecall, commandNamesRecall, fileRecallFor, materialize, parseRecallPath, recallRoot, recallRootShown, rewriteCommand, sidDir, type FileRecall } from "./recallfile.ts";
 import { buildCut } from "./summary.ts";
@@ -318,6 +319,7 @@ export class Zip implements ZipControl {
 	}
 	private statesShown = new Set<string>();
 	private lensSticky = new Map<string, string>();
+	private imagePeak?: { before: number; after: number; deferred: number };
 
 	/** First pi-zip session on this machine: one line that explains when older context changes. */
 	welcome(ctx: Any) {
@@ -531,6 +533,7 @@ export class Zip implements ZipControl {
 		this.model = ctx?.model;
 		this.ttlNoticed = false;
 		this.lensSticky.clear();
+		this.imagePeak = undefined;
 		this.restoreState(branch);
 		this.nextEdit = pendingSummary(branch) ? this.scaleOf(ctx).O : null;
 		this.detectConflict(ctx);
@@ -715,6 +718,7 @@ export class Zip implements ZipControl {
 	async agentStart(ctx: Any): Promise<void> {
 		const kind = this.startKind, s = this.start;
 		this.runStarts++;
+		this.imagePeak = undefined;
 		this.startKind = null;
 		this.start = null;
 		if (kind === "driven") return;
@@ -744,6 +748,10 @@ export class Zip implements ZipControl {
 		this.promptStart = false;
 		this.inRun = false;
 		this.writeUnwritten();
+		if (this.imagePeak) {
+			attempt(() => this.pi.appendEntry("pi-zip/image-budget", this.imagePeak), undefined);
+			this.imagePeak = undefined;
+		}
 		const s = this.version, d = { v: s.v, pi: s.pi, since: s.since }; // at the end of a run, unless the newest entry on this branch says the same
 		if (!(s.last?.v === d.v && s.last?.pi === d.pi)) attempt(() => this.pi.appendEntry(VERSION_CUSTOM, (s.last = d)), undefined);
 	}
@@ -1288,6 +1296,20 @@ export class Zip implements ZipControl {
 		if (lensOut) {
 			this.ledger({ type: "lazy_lens", lensed: lensOut.lensed, savedTok: lensOut.savedTok });
 			out = { messages: lensOut.messages, applied: out?.applied ?? new Set<string>() };
+		}
+		// Independent of the token lens: old pixels can exceed a gateway's
+		// byte budget even when the context is nearly empty. No durable edit.
+		if (this.recallMode === "tool" && (!Array.isArray(m?.input) || m.input.includes("image"))) {
+			const view = attempt(() => imageView(out?.messages ?? e.messages, () => {
+				const active = this.pi.getActiveTools?.(); // tool selection can also change mid-run
+				return Array.isArray(active) && !active.includes(RECALL_TOOL) ? [] : this.branch(ctx);
+			}), null);
+			if (view) {
+				const { messages, ...stats } = view;
+				if (!this.imagePeak && !this.quiet) this.notify(ctx, `${PRODUCT}: deferred ${stats.deferred} tool image(s) to fit the request byte limit · originals available via zip_recall`);
+				if (!this.imagePeak || stats.before > this.imagePeak.before) this.imagePeak = stats;
+				out = { messages, applied: out?.applied ?? new Set<string>() };
+			}
 		}
 		this.requestStart(ctx);
 		return out ? { messages: out.messages } : undefined;

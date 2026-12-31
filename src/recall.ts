@@ -2,7 +2,8 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { handleFor, PH_MARK, RECALL_TOOL, shortArgs } from "./placeholder.ts";
+import { handleFor, outputHandle, PH_MARK, RECALL_TOOL, shortArgs } from "./placeholder.ts";
+import { recallImage } from "./images.ts";
 import { commandRecallHandles, parseRecallPath } from "./recallfile.ts";
 import { measure, recallCallLine, recallResultLines, type RecallSectionInfo } from "./ui.ts";
 import { type Any, clamp, clip, safeSlice, textOf } from "./util.ts";
@@ -187,17 +188,6 @@ export function recallSections(items: RecallItem[], opts: { grep?: string; range
 		parts.push(`${sectionHead({ ...it, text: it.text })}\n${slice.text}`);
 	}
 	return { text: parts.join("\n\n"), ok, missing, sections };
-}
-
-// Cache only the derivation from an entry's id, never its text, label, order or
-// presence on a branch. A /tree, a fork or an edit must see the current view.
-const outputHandles = new WeakMap<object, { id: string; handle: string }>();
-function outputHandle(en: Any): string {
-	const known = outputHandles.get(en);
-	if (known && known.id === en.id) return known.handle;
-	const handle = handleFor(en.id);
-	outputHandles.set(en, { id: en.id, handle });
-	return handle;
 }
 
 /** Tool outputs on this branch, oldest first. Exact lookups need the running
@@ -704,11 +694,11 @@ export function searchPoolOf(branch: Any[], grep: string, tool?: string): number
 /** Handles the model already recalled in this branch (F4: never refold them). */
 export function recalledHandlesFromBranch(branch: Any[]): Set<string> {
 	const out = new Set<string>();
-	// A mixed call can be rejected before any lookup. Only its successful
+	// Mixed and image calls can be rejected before any lookup. Only a successful
 	// result proves that a handle was actually served (including on reload).
 	for (const en of branch) {
 		const m = en?.type === "message" ? en.message : null;
-		if (m?.role === "toolResult" && m.toolName === RECALL_TOOL && !m.isError && m.details?.dialogue && Array.isArray(m.details.handles)) {
+		if (m?.role === "toolResult" && m.toolName === RECALL_TOOL && !m.isError && (m.details?.dialogue || m.details?.image) && Array.isArray(m.details.handles)) {
 			for (const h of m.details.handles) if (typeof h === "string" && h) out.add(h);
 		}
 		if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
@@ -716,7 +706,7 @@ export function recalledHandlesFromBranch(branch: Any[]): Set<string> {
 			if (c?.type !== "toolCall") continue;
 			const a: Any = c.arguments ?? {};
 			if (c.name === RECALL_TOOL) {
-				if (typeof a.dialogue === "string" && a.dialogue.trim()) continue;
+				if (a.image || (typeof a.dialogue === "string" && a.dialogue.trim())) continue;
 				if (typeof a.handle === "string" && a.handle.trim()) out.add(a.handle.trim());
 				if (Array.isArray(a.handles)) for (const h of a.handles) if (typeof h === "string" && h.trim()) out.add(h.trim());
 			} else if (c.name === "bash") {
@@ -919,6 +909,7 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 				notes: { type: "string", description: "Find earlier assistant replies on this branch, even before compaction. Literal phrase, ignore case. Batch with | (newest two per phrase). Historical claims only. Use alone or with offset/limit." },
 				requests: { type: "string", description: "Search this branch's earlier user statements, even before compaction. Literal words ANDed, ignore case. A partial or spelling lead is not a match. Batch up to 8 queries with | (latest two each). Use alone or with offset/limit." },
 				handle: { type: "string", description: "A handle from a folded block's marker line or a summary" },
+				image: { type: "number", description: "Only for a deferred tool image: 1-based image number with one handle, no other selectors. Request one at a time. Omit or use 0 for text." },
 				handles: { type: "array", items: { type: "string" }, description: "Optional batch: several handles at once; each is returned as its own labelled section" },
 				grep: { type: "string", description: "Optional: only lines matching this case-insensitive regular expression, with line numbers (applied to every handle). Without any handle: searches every earlier tool output of the session" },
 				tool: { type: "string", description: 'Only with grep without a handle: restrict tool outputs by name, e.g. "bash" or "read". Omit for dialogue, requests and notes.' },
@@ -956,6 +947,22 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			const requests = typeof params?.requests === "string" && params.requests.trim();
 			const notes = typeof params?.notes === "string" && params.notes.trim();
 			const dialogue = typeof params?.dialogue === "string" && params.dialogue.trim();
+			const image = params?.image;
+			if (image != null && image !== 0) {
+				try {
+					if (!Number.isSafeInteger(image) || image < 1 || !params?.handle?.trim() || handles.length !== 1 || params.handles?.length ||
+						requests || notes || dialogue || tool || range?.trim() || grep?.trim() || offset || limit)
+						throw Error('For one image use only {"handle":"...","image":1} (1-based).');
+					if (Array.isArray(ctx.model?.input) && !ctx.model.input.includes("image")) throw Error("The current model does not accept images.");
+					const sm = ctx.sessionManager;
+					const { entryId, part, preview } = await recallImage(sm.getBranch(), handles[0], image, sm.buildSessionProjection?.()?.messages);
+					const text = `[${handles[0]} · image ${image}${preview ? " · resized preview, original retained in session" : ""} · historical tool output]`;
+					hooks.onRecall(handles, 0, [entryId]);
+					return { content: [{ type: "text", text }, part], details: { handles, image, preview, resolved: 1, missing: 0, sections: [] }, isError: false };
+				} catch (err) {
+					return { content: [{ type: "text", text: `${RECALL_TOOL} failed: ${err instanceof Error ? err.message : String(err)}` }], details: {}, isError: true };
+				}
+			}
 			if (requests || notes || dialogue) {
 				try {
 					// A stray tool filter alone cannot change which Q&A pairs qualify.

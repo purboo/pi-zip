@@ -18,6 +18,17 @@ export function handleFor(entryId: string): string {
 	return BigInt("0x" + hex).toString(36).padStart(Math.ceil(48 / Math.log2(36)), "0").slice(-10);
 }
 
+// Cache only the derivation from an entry's id, never its text, label, order or
+// presence on a branch. A /tree, a fork or an edit must see the current view.
+const outputHandles = new WeakMap<object, { id: string; handle: string }>();
+export function outputHandle(en: Any): string {
+	const known = outputHandles.get(en);
+	if (known && known.id === en.id) return known.handle;
+	const handle = handleFor(en.id);
+	outputHandles.set(en, { id: en.id, handle });
+	return handle;
+}
+
 export interface KeyLine {
 	no: number;
 	text: string;

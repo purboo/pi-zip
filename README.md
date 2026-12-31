@@ -20,7 +20,7 @@ Try it for one run without installing: `pi -e npm:pi-zip`.
 - **Summarise.** When folding is not enough, older history is replaced by one summary, written in the background while you work or are away. It quotes your first and newest requests word for word and indexes earlier outputs by handle; recall can still search every one of them. Atlas removes redundant directory detail from the model view without discarding the rows needed for the next merge. Journal lets the writer select unchanged facts instead of retyping them.
 - **Only when it pays.** Every edit makes the provider rewrite its prompt cache. pi-zip edits only when the expected savings beat that rewrite plus the summary call: freely once the cache has expired (you were away), rarely while it is warm.
 - **Learned, not configured.** How long your provider really keeps its cache, how fast the context grows, the real token count and how long a summary takes are all measured from the session as you work.
-- **Recent work stays.** Your current and previous prompt are never summarised, and their outputs stay in full unless they are 60 or more requests old, or can simply be re-read after a pause.
+- **Recent work stays.** Your current and previous prompt are never summarised. Their tool outputs stay in full unless they are 60 or more requests old, can simply be re-read after a pause, or tool images need [paging to fit the request](#recall).
 - **Nothing is lost, nobody waits.** Session entries are only appended, never deleted. Only tool outputs are folded: your messages, tool-call arguments and thinking change only when a summary replaces older history, and the system prompt and tool definitions never change. The only wait left is near Pi's own compaction point, a few requests before Pi itself would stop to compact.
 
 The rules, the decision formula, what is proved about it (partly machine-checked in Lean) and its known limits are in [docs/design.md](https://github.com/purboo/pi-zip/blob/master/docs/design.md).
@@ -121,6 +121,7 @@ The model recalls by itself when it needs the content:
 zip_recall({ handles: ["k3f9a0x1qz", "m2b7c4d8ww"] })
 zip_recall({ handle: "k3f9a0x1qz", grep: "ERROR|FAIL" })
 zip_recall({ handle: "k3f9a0x1qz", range: "120-240" })
+zip_recall({ handle: "k3f9a0x1qz", image: 1 })   // one tool image, numbered from 1
 zip_recall({ grep: "ECONNREFUSED" })     // no handle: searches every earlier tool output
 zip_recall({ requests: "build owner|release date" }) // earlier user statements on this branch
 zip_recall({ notes: "calibration report" })          // text of earlier completed assistant replies
@@ -129,7 +130,9 @@ zip_recall({ dialogue: "Cantor queue" })   // ranked question/answer pairs for o
 
 `requests` searches prior user messages, not tool outputs. It returns historical quotes, newest first, so the model can check what you actually said even when the summary left it out. On a literal miss it can flag a possible spelling variant. After compaction pi-zip can also suggest a search when a question names a topic missing from the summary. The suggestion uses words from the current prompt, not old instructions. No new database or configuration is needed. This requires `zip_recall` and the original entries on the current branch. Results are evidence, not a guarantee that a statement still applies.
 
-Recall of tool outputs is exact, paged and also reaches outputs from before a summary or compaction. When a tool allowlist hides `zip_recall`, the same originals are written on demand to files under `~/.cache/pi-zip/recall/` for `read`, `grep` or `bash`. Paging, search rules, recall files and their privacy are in [docs/details.md](https://github.com/purboo/pi-zip/blob/master/docs/details.md#recall).
+**Large screenshots.** Several images can exceed a gateway's byte limit even with room for thousands more tokens. Above an estimated 7.5 MiB, pi-zip can replace individual tool images with recall instructions for this request only. Newer images get priority. Captions and user uploads stay intact. The model can ask for one image at a time, including after compaction. If the original is too big to send, the tool tries a labelled preview. This needs an image-capable model and `zip_recall`. It cannot guarantee a particular provider's payload size.
+
+Recall of text outputs is exact, paged and also reaches outputs from before a summary or compaction. When a tool allowlist hides `zip_recall`, the same originals are written on demand to files under `~/.cache/pi-zip/recall/` for `read`, `grep` or `bash`. Paging, search rules, recall files and their privacy are in [docs/details.md](https://github.com/purboo/pi-zip/blob/master/docs/details.md#recall).
 
 `dialogue` finds a short answer by the question that prompted it. For example, if you asked about the Cantor queue and the answer was just "427 jobs", the model can look up both together. It can give two or three clues for one topic in the same tool call. Put the distinctive name first: a long query may be shortened. If the model adds a `tool` filter by mistake, the result says it was ignored; dialogue never searches tool output. Results are up to three **candidates**, newest first, with the two speakers labeled. Check the scope and any later corrections. This bounded, local search needs some shared wording; it does not make another model request or build a database.
 

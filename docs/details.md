@@ -147,6 +147,14 @@ zip_recall({ handle: "k3f9a0x1qz", offset: 20000, limit: 50000 }) // up to 50,00
 
 Paging is by characters, so even one 45,000-character line can be read in full, and the pages add up to the original byte for byte. `offset` and `limit` also page a `grep` or `range` selection. `grep` is a case-insensitive regular expression; patterns that could backtrack badly (nested quantifiers, quantified alternation, back-references, very long patterns) are searched as literal text instead.
 
+### Image paging
+
+A small token count is not a byte limit. On an image-capable model with `zip_recall` active, `context_with_system` checks requests containing tool images after ordinary folds and the text lens. It estimates UTF-8 JSON bytes of the Pi messages, excluding local `details` and counting the encoded image data without copying or decoding it. The 7.5 MiB target leaves 512 KiB of headroom against an 8 MiB gateway. This is not an exact measurement of the final provider payload. Provider formatting, other extensions and smaller limits can still lead to HTTP 413.
+
+Only image parts of unedited tool results with a unique call ID, matching original content and unique handle on the current branch are eligible. The planner first reserves everything else plus a short marker per candidate. It then admits images newest first, skipping those that won't fit and using the remaining room for smaller ones. This includes results of the current tool batch when the batch itself is oversized. A newly recalled image thus has priority over older copies. User uploads, captions, tool-call arguments, reasoning and system messages are never removed to make room. If even the protected content and markers cannot fit, the view is left alone. No `context_edit`, original deletion, side file, model retry or background image decoding. The first deferral can show a notice; `pi-zip/image-budget` at run end stores just the largest affected request's estimated `before` and `after` bytes and count `deferred`.
+
+`zip_recall({handle: "k3f9a0x1qz", image: 1})` requests a single image by its 1-based position among the images in that result, without text selectors, batching or ancestor lookup. The tool returns the original encoded data and MIME type when they fit. Over 7 MiB or when protected content limits the remaining space, it asks Pi to make a labelled preview on demand. If it cannot make a preview or there is no room, it reports that instead. The original stays in the session. As with other tool results, the returned image can itself be recorded in session history. Plain handle, grep, range and file recall are text only.
+
 ### Recall through files
 
 When a tool allowlist hides `zip_recall` (`pi --tools read,grep,bash`, sub-agent launchers) but `read`, `grep` or `bash` is active, pi-zip folds exactly as in full mode and points the model at a file instead of the tool:

@@ -526,6 +526,9 @@ export function applyLazyLens(messages: readonly Any[], opts: LazyLensOpts): Laz
 	for (let i = 0; i < messages.length; i++) {
 		const m = messages[i];
 		if (m?.role !== "toolResult" || typeof m.toolCallId !== "string") continue;
+		// A text lens replaces the whole content array. Never strip images
+		// (or other non-text parts) along with a long caption.
+		if (Array.isArray(m.content) && m.content.some((p: Any) => p?.type !== "text")) continue;
 		const tool = String(m.toolName ?? callMeta.get(m.toolCallId)?.tool ?? "tool");
 		if (tool === RECALL_TOOL) continue;
 		const entryId = resultEntry.get(m.toolCallId);
