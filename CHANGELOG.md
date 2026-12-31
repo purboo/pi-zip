@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.4
 
 - **Faster exact recall.** Looking up a handle no longer builds the labels and text of every other output. Only the handle derived from an entry's id is memoized, not its body or membership on a branch.
 - **Fewer rejected searches.** If the model sends `dialogue` with a single local handle and `grep`, the first call can return two bounded, separately labeled results. No implicit search across outputs or parent files. Ambiguous calls still ask for separate queries.
