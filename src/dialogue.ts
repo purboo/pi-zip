@@ -24,7 +24,7 @@ function tokens(text: string, visit: (term: string, at: number, end: number) => 
 
 type Field = { text: string; length: number; counts: number[]; positions: number[] };
 type Pair = { turn: number; question: Field; reply: Field; literal: boolean; score: number };
-export type DialogueStats = { scanned: number; limited: boolean; candidates: number; keys: number; shortened?: true; ignoredTool?: true };
+export type DialogueStats = { scanned: number; limited: boolean; candidates: number; keys: number; shortened?: true; ignoredTool?: true; skippedGrep?: true };
 
 // Tool input can include a pasted paragraph. Look one code point past the cap
 // so a clipped identifier or number never becomes a different search term.

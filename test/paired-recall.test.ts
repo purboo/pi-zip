@@ -62,10 +62,47 @@ describe("two independent first pages", () => {
 		expect(none.isError).toBe(false);
 	});
 
+	test("no target: serve only a bounded Q&A page, explicitly mark the skipped grep, never read output bodies", async () => {
+		const { exec, branch, logs, tool } = fixture();
+		for (const e of branch) if (e.message?.role === "toolResult") Object.defineProperty(e.message, "content", { get() { throw Error("ambient scan"); } });
+		for (const filter of ["", "private-tool"]) for (const limit of [10, 50000]) {
+			const args = { dialogue: "Orchid", handle: "", handles: [], grep: "private-pattern", tool: filter, range: "", offset: 0, limit };
+			const qa = await exec({ dialogue: args.dialogue, tool: filter, limit: Math.min(limit, 1600) });
+			const out = await exec(args);
+			expect(out.isError).toBe(false);
+			expect(out.content[0].text).toStartWith("[Q&A only; grep not run.");
+			expect(out.content[0].text).toEndWith("\n" + qa.content[0].text);
+			expect(out.details).toEqual({ ...qa.details, dialogue: { ...qa.details.dialogue, skippedGrep: true } });
+			expect(logs.at(-1)).toEqual([[], out.content[0].text.length, [], out.details.dialogue]);
+			expect(JSON.stringify([out, logs])).not.toMatch(/private-tool|private-pattern|secret|unrelated/);
+			expect(tool.renderResult(out, {}, { fg: (_: string, t: string) => t }).render(60)[0]).toContain("grep not run");
+		}
+		const miss = await exec({ dialogue: "absent", grep: "depth" });
+		expect(miss.details).toMatchObject({ handles: [], resolved: 0, dialogue: { skippedGrep: true, candidates: 0 } });
+		expect(miss.content[0].text).toContain("No candidate.");
+		for (const extra of [{ offset: -1 }, { offset: 1 }, { grep: "a".repeat(257) }, { range: "1" }, { notes: "x" }, { requests: "x" }, { image: 1 }]) {
+			expect((await exec({ dialogue: "Orchid", grep: "depth", ...extra })).isError).toBe(true);
+		}
+		expect(logs).toHaveLength(9);
+	});
+
+	test("a matching tool name is redundant, not a way to select an ambiguous, edited or missing output", async () => {
+		const { exec, branch, logs } = fixture();
+		const filtered = { ...mixed, tool: " read " };
+		expect(await exec(filtered)).toEqual(await exec(mixed));
+		expect((await exec({ ...filtered, tool: "bash" })).isError).toBe(true);
+		branch.push(result("r", "other", "another depth"));
+		expect((await exec(filtered)).isError).toBe(true);
+		branch.pop();
+		branch.push({ type: "context_edit", targetId: "r", replacement: { content: "redacted" } });
+		expect((await exec(filtered)).isError).toBe(true);
+		expect(logs).toHaveLength(2);
+	});
+
 	test("no broad grep, raw output, foreign edit, uncertain target, extra channel, parent fallback or ambiguous paging", async () => {
 		const { exec, branch, logs } = fixture();
-		for (const other of [{ handle: "" }, { handle: "0000000000" }, { handles: [handleFor("other")] }, { grep: " " }, { grep: "a".repeat(257) },
-			{ notes: "notes" }, { requests: "earlier" }, { range: "1-2" }, { tool: "read" }, { offset: 1 }]) {
+		for (const other of [{ handle: "", range: "1-2" }, { handle: "0000000000" }, { handles: [handleFor("other")] }, { grep: " " }, { grep: "a".repeat(257) },
+			{ notes: "notes" }, { requests: "earlier" }, { range: "1-2" }, { tool: "bash" }, { offset: 1 }]) {
 			const out = await exec({ ...mixed, ...other });
 			expect(out.isError).toBe(true);
 			expect(out.content[0].text).toContain("Conflicting searches");

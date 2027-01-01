@@ -2,7 +2,7 @@
 // extension runner and cancellation path. No API requests or user session data.
 // PI_OFFLINE=1 node bench/dialogue-watch.mjs [path/to/src/index.ts]
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, VERSION } from '@earendil-works/pi-coding-agent';
@@ -21,7 +21,7 @@ try {
 	});
 	await resourceLoader.reload();
 	const sm = SessionManager.inMemory(dir);
-	({ session } = await createAgentSession({ ...opts, modelRuntime, model: faux.getModel(), resourceLoader, sessionManager: sm, tools: ['zip_recall'] }));
+	({ session } = await createAgentSession({ ...opts, modelRuntime, model: faux.getModel(), resourceLoader, sessionManager: sm, tools: ['zip_recall', 'read'] }));
 	const errors = [], events = [], notices = [], listeners = new Set();
 	await session.bindExtensions({ mode: 'tui', onError: e => errors.push(e.error), uiContext: {
 		notify: (msg, level) => notices.push({ msg, level }),
@@ -90,8 +90,23 @@ try {
 	}
 	assert.deepEqual(events, ['zip_recall', 'zip_recall']);
 	assert.equal(faux.state.callCount, 8);
+	// A later incident after real work on the same prompt gets another chance.
+	// The only reads are of this temporary fixture; no user files or shell.
+	writeFileSync(join(dir, 'fixture.txt'), 'row\n'.repeat(10));
+	const steps = Array.from({ length: 8 }, (_, i) => fauxAssistantMessage([
+		fauxToolCall('read', { path: 'fixture.txt', offset: i + 1, limit: 1 }),
+	], { stopReason: 'toolUse' }));
+	faux.setResponses([call(query), ...steps, call(query), fauxAssistantMessage('done')]);
+	await session.prompt('Make progress between two lookups.');
+	assert.equal(end(), 'stop');
+	assert.deepEqual(events.slice(2), Array(8).fill('read'));
+	assert.equal(stops().length, 6);
+	assert.equal(resumes().length, 4);
+	assert.equal(resumes().at(-1).details.stop, stops().at(-1).id);
+	assert.equal(session.messages.filter(m => m.role === 'user').length, 5);
+	assert.equal(listeners.size, baseline);
 	assert.deepEqual(errors, []);
-	console.log('PASS: resumed once; capped repeated failures; manual abort and Esc during cancellation stayed stopped.');
+	console.log('PASS: bounded recovery renewed after progress; repeated failures, manual abort and Esc stayed stopped.');
 } finally {
 	session?.dispose();
 	rmSync(dir, { recursive: true, force: true });

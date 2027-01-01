@@ -139,7 +139,7 @@ describe('branch dialogue', () => {
 		let tool:any; const calls: unknown[][]=[];
 		registerRecallTool({registerTool:(t:any)=>tool=t} as any,{onRecall:(...args)=>calls.push(args)});
 		const exec=(args:Record<string,unknown>)=>tool.execute('id',args,undefined,undefined,{sessionManager:{getBranch:()=>branch}});
-		for(const extra of [{notes:'x'},{requests:'x'},{grep:'x'},{handle:'x'},{handles:['x']},{range:'1'},{handle:'h',grep:'x',range:'1',requests:'y',notes:'z'}]) {
+		for(const extra of [{notes:'x'},{requests:'x'},{grep:'x',offset:1},{handle:'x'},{handles:['x']},{range:'1'},{handle:'h',grep:'x',range:'1',requests:'y',notes:'z'}]) {
 			for(const filter of ['', 'bash']) {
 				const failed=await exec({dialogue:'Clary',tool:filter,...extra});
 				expect(failed.isError).toBe(true);

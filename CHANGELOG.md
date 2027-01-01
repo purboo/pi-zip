@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.6
+
+- **Recover again after progress.** An unattended task that hits another runaway dialogue query after eight distinct successful non-recall tool rounds can continue again. No more than three automatic continuations per user request, each a normal billed turn. An immediate loop, repeated polls and manual cancellation do not renew recovery.
+- **Mixed recall.** A first-page `dialogue` + `grep` without a handle can return the Q&A page, explicitly marked **grep not run**. With a single local handle a redundant tool name is accepted only when it matches the unique output. No implicit search across outputs or parent files.
+
 ## 0.12.5
 
 - **A separate byte budget for images.** A few inline screenshots can exceed an HTTP request limit even when plenty of tokens remain. On large requests pi-zip can defer individual tool images, keeping the captions, recent images that fit, and all user uploads. The original entries are never changed. `zip_recall({handle, image: 1})` returns one image from the current branch, or a labelled preview when the original is too large to send. No new settings or dependencies.

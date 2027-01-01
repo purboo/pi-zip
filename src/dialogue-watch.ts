@@ -1,7 +1,8 @@
 // Pi can stop the whole response, not one argument. Act only on a live,
 // solitary, still-growing interactive recall. Never change the provider's
 // partial message, run a partial call or synthesize a user turn to retry it.
-import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent } from "@earendil-works/pi-coding-agent";
+import { isDeepStrictEqual } from "node:util";
+import type { ExtensionAPI, ExtensionContext, MessageUpdateEvent, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { RECALL_TOOL } from "./placeholder.ts";
 import { attempt } from "./util.ts";
 
@@ -80,9 +81,49 @@ const guidance = "[pi-zip: a repeated dialogue query was stopped before executio
 
 type Ticket = { session: string; base: string; call: string; stop?: string };
 
-// One continuation per user request, not per agent_start: sendMessage starts
-// another run itself. The branch is evidence of *spent* attempts only. A
-// persisted stop, reload, fork or ordinary Esc can never arm a continuation.
+const PROGRESS_ROUNDS = 8, PROGRESS_WINDOW = 512, MAX_RESUMES = 3;
+type Work = { name: string; args: unknown };
+
+// Only on a repeat intervention. Require different work, not elapsed time,
+// extension wakes, successful recalls or the same poll with fresh call IDs.
+// At most one credit per assistant turn, even for a parallel batch. Compare
+// arguments in place; never read result bodies or persist a fingerprint.
+function madeProgress(branch: SessionEntry[], start: number, end: number): boolean {
+	const work: Work[] = [];
+	const seen = new Set<string>();
+	const pending = new Map<string, Work>();
+	let rounds = 0, credited = false;
+	for (let i = Math.max(start, end + 1 - PROGRESS_WINDOW); i <= end; i++) {
+		const e = branch[i];
+		if (e.type !== "message") continue;
+		const m = e.message;
+		if (m.role === "toolResult") {
+			const call = pending.get(m.toolCallId);
+			pending.delete(m.toolCallId);
+			if (!call || m.isError !== false || call.name !== m.toolName) continue;
+			if (work.some(w => w.name === call.name && isDeepStrictEqual(w.args, call.args))) continue;
+			// Remember every success: repeating a batch must not earn a
+			// fresh round for a different member of the same batch.
+			work.push(call);
+			if (!credited && ++rounds === PROGRESS_ROUNDS) return true;
+			credited = true;
+			continue;
+		}
+		pending.clear();
+		credited = false;
+		if (m.role !== "assistant" || m.stopReason !== "toolUse") continue;
+		for (const c of m.content) {
+			if (c.type !== "toolCall" || !c.id) continue;
+			if (seen.has(c.id)) { pending.delete(c.id); continue; }
+			seen.add(c.id);
+			if (c.name && c.name !== RECALL_TOOL && c.arguments && typeof c.arguments === "object") pending.set(c.id, { name: c.name, args: c.arguments });
+		}
+	}
+	return false;
+}
+
+// A new agent run is not a new user request. Branch history can only
+// constrain a live ticket; a saved stop, reload or fork never arms one.
 function eligible(ctx: ExtensionContext, ticket: Ticket): boolean {
 	const sm = ctx.sessionManager;
 	if (!ticket.stop || sm.getSessionId() !== ticket.session || sm.getLeafId() !== ticket.stop) return false;
@@ -100,10 +141,15 @@ function eligible(ctx: ExtensionContext, ticket: Ticket): boolean {
 	if (calls.length !== 1 || calls[0].name !== RECALL_TOOL || calls[0].id !== ticket.call) return false;
 	while (branch[i]?.id !== ticket.base && branch[i]?.type === "custom") i--;
 	if (branch[i]?.id !== ticket.base) return false;
+	const end = i;
+	let attempts = 0, barrier = -1;
 	for (; i >= 0; i--) {
 		const e = branch[i];
-		if (e.type === "custom_message" && e.customType === RESUME) return false;
-		if (e.type === "message" && e.message.role === "user") return true;
+		if (e.type === "message" && e.message.role === "user") return !attempts || madeProgress(branch, barrier + 1, end);
+		const resume = e.type === "custom_message" && e.customType === RESUME;
+		if (resume && ++attempts >= MAX_RESUMES) return false;
+		if (barrier < 0 && (resume || (e.type === "custom" && e.customType === STOP) ||
+			(e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "aborted"))) barrier = i;
 	}
 	return false;
 }

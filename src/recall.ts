@@ -874,14 +874,22 @@ export interface RecallHooks {
 const CONFLICT = 'Conflicting searches. For Q&A retry with ONLY {"dialogue":"name topic"}. Send other searches in separate calls without dialogue.';
 const MIXED_PAGE_CHARS = 1600;
 
-// Salvage only two fully specified, independent lookups. No ambient output
-// scan, parent-file fallback, foreign edit, or choice of a shared next offset.
-function pairedRecall(branch: Any[], dialogue: string, handle: string, grep: string, limit: unknown, hooks: RecallHooks) {
+// A mixed first page never authorizes a broad scan or a parent-file lookup.
+// Without a target, return Q&A only and identify the unserved search.
+function mixedRecall(branch: Any[], dialogue: string, handle: string | undefined, grep: string, tool: string | undefined, limit: unknown, hooks: RecallHooks) {
+	const page = clamp(int(limit) ?? MIXED_PAGE_CHARS, 1, MIXED_PAGE_CHARS);
+	if (!handle) {
+		const qa = searchDialogue(branch, dialogue, { limit: page, tool });
+		qa.stats.skippedGrep = true;
+		const text = `[Q&A only; grep not run. If tool output is needed, send grep${tool ? " + tool" : ""} without dialogue. Page Q&A with dialogue alone.]\n${qa.text}`;
+		hooks.onRecall([], text.length, [], qa.stats);
+		return { content: [{ type: "text", text }], details: { handles: [], resolved: qa.matched, missing: 0, sections: [], dialogue: qa.stats }, isError: false };
+	}
 	const hits = branchOutputs(branch, new Set([handle]));
-	if (hits.length !== 1) throw Error(CONFLICT);
+	// Check the filter against the unique result, never use it to disambiguate.
+	if (hits.length !== 1 || (tool && hits[0].tool !== tool)) throw Error(CONFLICT);
 	const hit = hits[0];
 	if (branch.some(e => e?.type === "context_edit" && e.targetId === hit.entryId && !textOf(e.replacement?.content).startsWith(PH_MARK))) throw Error(CONFLICT);
-	const page = clamp(int(limit) ?? MIXED_PAGE_CHARS, 1, MIXED_PAGE_CHARS);
 	const qa = searchDialogue(branch, dialogue, { limit: page });
 	const output = recallSections([hit], { grep, limit: page });
 	const text = `[Two independent results. grep applies only to the named output. For more, page each separately: dialogue alone, or handle + grep.]\n${qa.text}\n\n${output.text}`;
@@ -965,15 +973,11 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			}
 			if (requests || notes || dialogue) {
 				try {
-					// A stray tool filter alone cannot change which Q&A pairs qualify.
-					// Never discard a second query or guess which channel it targets.
 					const outputSearch = handles.length || grep?.trim() || range?.trim();
 					if (dialogue && (outputSearch || requests || notes)) {
-						if (!requests && !notes && !tool && !range?.trim() && handles.length === 1 && /^[0-9a-z]{10}$/.test(handles[0]) &&
-							grep?.trim() && grep.length <= GREP_MAX_PATTERN && (offset === undefined || offset === 0)) {
-							return pairedRecall(ctx.sessionManager.getBranch(), dialogue, handles[0], grep, limit, hooks);
-						}
-						throw Error(CONFLICT);
+						if (requests || notes || range?.trim() || !grep?.trim() || grep.length > GREP_MAX_PATTERN || (offset !== undefined && offset !== 0)) throw Error(CONFLICT);
+						if (handles.length > 1 || (handles.length && !/^[0-9a-z]{10}$/.test(handles[0]))) throw Error(CONFLICT);
+						return mixedRecall(ctx.sessionManager.getBranch(), dialogue, handles[0], grep, tool, limit, hooks);
 					}
 					if (!dialogue && (outputSearch || tool || (requests && notes))) throw new Error(`Pass ${notes ? "notes" : "requests"} alone or with offset/limit.`);
 					const branch = ctx.sessionManager.getBranch();
